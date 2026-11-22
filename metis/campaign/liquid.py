@@ -7,6 +7,11 @@ recipe fits when its droplets together are at most the pipettable volume ``P``; 
 of ``P`` is topped up with the diluent. ``P`` is the whole sample unless part of every
 sample is taken by liquids the dispenser does not add: with 1.75 µL of a 10 µL sample
 taken, ``P`` = 8.25 µL. Concentrations are always per the whole sample ``V``.
+
+The part the dispenser does not add (``R = V - P``) may already contain some of the
+variables. ``reserved_concentrations`` gives their concentrations inside that liquid (its
+own recipe, not what they reach in the sample). A variable then starts at
+``b = C_R * R / V`` in every sample, and its pipettable values are ``b + k * step``.
 """
 import math
 from dataclasses import dataclass
@@ -39,19 +44,32 @@ def _fmt(value):
     return '{:.4g}'.format(float(value))
 
 
+def is_pipetted(variable):
+    """Whether the dispenser adds this variable: a numeric one from its stock, unless it is held at
+    a value without a stock (set by hand); a categorical one when it has a volume."""
+    if variable.numeric:
+        return not (variable.held and variable.stock is None)
+    return variable.volume_ul > 0
+
+
 @dataclass(frozen=True)
 class LiquidHandling:
-    """A dispenser setting: sample volume (uL), droplet size (nL, default 4), diluent name and
-    the pipettable volume (uL; None: the whole sample).
+    """A dispenser setting: sample volume (uL), droplet size (nL, default 4), diluent name, the
+    pipettable volume (uL; None: the whole sample) and ``reserved_concentrations``: for the
+    part of each sample the dispenser does not add, the concentration of each variable inside
+    that liquid (a dict ``{variable name: concentration}``, in the variable's unit).
 
             Validated on construction (positive numbers, a pipettable volume no larger than
-            the sample, a droplet smaller than the pipettable volume). A pipettable volume
-            equal to the sample is stored as None.
+            the sample, a droplet smaller than the pipettable volume, concentrations of 0 or
+            more and only with a pipettable volume below the sample). A pipettable volume
+            equal to the sample is stored as None; the concentrations as sorted (name, value)
+            pairs, so the setting stays hashable.
     """
     sample_volume_ul: float
     droplet_nl: float = DEFAULT_DROPLET_NL
     diluent: str = 'Water'
     pipettable_volume_ul: float = None
+    reserved_concentrations: tuple = None
 
     def __post_init__(self):
         for name, label in (('sample_volume_ul', 'The sample volume'), ('droplet_nl', 'The droplet size')):
@@ -78,7 +96,31 @@ class LiquidHandling:
                                None if value >= self.sample_volume_ul * (1 - TOLERANCE) else value)
             if self.droplet_nl > self.pipettable_ul * 1000.0:
                 raise VariableError('One droplet is larger than the pipettable volume.')
+        if self.reserved_concentrations is not None:
+            object.__setattr__(self, 'reserved_concentrations', self._clean_concentrations())
         object.__setattr__(self, 'diluent', ' '.join(str(self.diluent or '').split()) or 'Water')
+
+    def _clean_concentrations(self):
+        """``reserved_concentrations`` checked and stored as sorted (name, value) pairs."""
+        given = self.reserved_concentrations
+        pairs = list(given.items() if isinstance(given, dict) else given)
+        if self.pipettable_volume_ul is None:
+            raise VariableError('Concentrations in the part of the sample the dispenser does not add need a '
+                                'pipettable volume below the sample volume.')
+        clean = {}
+        for name, value in pairs:
+            name = ' '.join(str(name).split())
+            if name in clean:
+                raise VariableError('{} is listed twice in the volume the dispenser does not add.'.format(name))
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                number = math.nan
+            if not (math.isfinite(number) and number >= 0):
+                raise VariableError('The concentration of {} in the {} µL the dispenser does not add must be a '
+                                    'number of 0 or more (got {!r}).'.format(name, _fmt(self.reserved_ul), value))
+            clean[name] = number
+        return tuple(sorted(clean.items()))
 
     # ------------------------------------------------------------------ volumes
     @property
@@ -90,6 +132,15 @@ class LiquidHandling:
     def reserved_ul(self):
         """Volume of each sample the dispenser does not fill (µL; 0 when it fills the whole sample)."""
         return self.sample_volume_ul - self.pipettable_ul
+
+    def initial(self, variable):
+        """Concentration of ``variable`` in each sample before dispensing: its concentration inside
+        the volume the dispenser does not add, diluted into the whole sample (0 when not listed, and
+        for a variable the dispenser does not add)."""
+        if not self.reserved_concentrations or not (variable.numeric and is_pipetted(variable)):
+            return 0.0
+        inside = dict(self.reserved_concentrations).get(variable.name, 0.0)
+        return inside * self.reserved_ul / self.sample_volume_ul
 
     @property
     def limit(self):
@@ -114,23 +165,29 @@ class LiquidHandling:
         return variable.stock * self.droplet_nl / (self.sample_volume_ul * 1000.0)
 
     def droplets(self, variable, values):
-        """Nearest whole number of droplets for each concentration."""
-        return np.rint(np.asarray(values, dtype=float) / self.step(variable)).astype(np.int64)
+        """Nearest whole number of droplets for each concentration (on top of what is already in
+        the sample; negative for a value below that)."""
+        values = np.asarray(values, dtype=float) - self.initial(variable)
+        return np.rint(values / self.step(variable)).astype(np.int64)
 
     def concentration(self, variable, droplets):
-        """Concentration made by ``droplets`` droplets, rounded to hide floating-point noise."""
+        """Concentration made by ``droplets`` droplets plus what is already in the sample, rounded
+        to hide floating-point noise."""
         step = self.step(variable)
         decimals = max(0, 12 - int(math.floor(math.log10(step))))
-        return np.round(np.asarray(droplets, dtype=float) * step, decimals)
+        return np.round(self.initial(variable) + np.asarray(droplets, dtype=float) * step, decimals)
 
     def snap(self, variable, values):
-        """Concentrations moved to the nearest whole number of droplets."""
-        return self.concentration(variable, self.droplets(variable, values))
+        """Concentrations moved to the nearest whole number of droplets (0 droplets at least: nothing
+        below what is already in the sample)."""
+        return self.concentration(variable, np.maximum(self.droplets(variable, values), 0))
 
     def droplet_range(self, variable):
-        """First and last droplet count inside a continuous variable's range (last < first: none)."""
-        step = self.step(variable)
-        return (int(math.ceil(variable.low / step - TOLERANCE)), int(math.floor(variable.high / step + TOLERANCE)))
+        """First and last droplet count inside a continuous variable's range (last < first: none).
+        Values below what is already in the sample cannot be made, so the first count is at least 0."""
+        step, start = self.step(variable), self.initial(variable)
+        return (max(0, int(math.ceil((variable.low - start) / step - TOLERANCE))),
+                int(math.floor((variable.high - start) / step + TOLERANCE)))
 
     def category_droplets(self, variable):
         """Droplets of a categorical variable's own liquid per sample."""
@@ -142,11 +199,13 @@ class LiquidHandling:
 
     # ------------------------------------------------------------------ persistence
     def to_dict(self):
-        """JSON-ready settings. The pipettable volume is only listed when it is set, so a
-        workbook without one can still be read by versions that do not know it."""
+        """JSON-ready settings. The pipettable volume and the concentrations are only listed when
+        they are set, so a workbook without them can still be read by versions that do not know them."""
         data = {'sample_volume_ul': self.sample_volume_ul, 'droplet_nl': self.droplet_nl, 'diluent': self.diluent}
         if self.pipettable_volume_ul is not None:
             data['pipettable_volume_ul'] = self.pipettable_volume_ul
+        if self.reserved_concentrations is not None:
+            data['reserved_concentrations'] = dict(self.reserved_concentrations)
         return data
 
     @classmethod
@@ -160,6 +219,9 @@ class LiquidHandling:
         if variable.kind == 'categorical':
             k = self.category_droplets(variable)
             return k, k
+        if variable.held:
+            k = int(self.droplets(variable, [variable.held_at])[0])
+            return k, k
         if variable.kind == 'continuous':
             return self.droplet_range(variable)
         k = self.droplets(variable, variable.levels)
@@ -169,32 +231,52 @@ class LiquidHandling:
         unit = ' ' + v.unit if v.unit else ''
         if v.stock is None:
             return [Issue('error', 'Enter the stock concentration of {}.'.format(v.name), v.name)]
-        if v.low < 0:
+        if (v.held_at if v.held else v.low) < 0:
             return [Issue('error', '{}: a concentration cannot be negative when it is pipetted.'.format(v.name), v.name)]
-        step, issues = self.step(v), []
-        if v.high > v.stock * (1 + TOLERANCE):
-            return [Issue('error', '{}: the maximum ({}{}) is above the stock concentration ({}{}), so no volume of '
-                          'stock can reach it. Use a more concentrated stock or lower the maximum.'.format(
-                              v.name, _fmt(v.high), unit, _fmt(v.stock), unit), v.name)]
+        step, start, issues = self.step(v), self.initial(v), []
+        margin = TOLERANCE * max(1.0, start)
+        already = '{}{} is already in each sample (from the {} µL the dispenser does not add)'.format(
+            _fmt(start), unit, _fmt(self.reserved_ul))
+        if v.held:
+            return self._check_held(v, unit, step, start, margin, already)
+        if start > 0 and v.high < start - margin:
+            return [Issue('error', '{}: {}, more than the maximum ({}{}). Raise the maximum.'.format(
+                v.name, already, _fmt(v.high), unit), v.name)]
+        if v.high > (start + v.stock) * (1 + TOLERANCE):
+            reach = ('the stock concentration ({}{})'.format(_fmt(v.stock), unit) if start == 0 else
+                     'the stock concentration plus what is already in each sample ({}{})'.format(
+                         _fmt(start + v.stock), unit))
+            return [Issue('error', '{}: the maximum ({}{}) is above {}, so no volume of stock can reach it. Use a more '
+                          'concentrated stock or lower the maximum.'.format(v.name, _fmt(v.high), unit, reach), v.name)]
         if v.kind == 'continuous':
+            if v.low < start - margin:
+                issues.append(Issue('warning', '{}: {}, so its values start there instead of at the minimum ({}{}).'
+                                    .format(v.name, already, _fmt(v.low), unit), v.name))
             first, last = self.droplet_range(v)
             if last < first:
                 issues.append(Issue('error', '{}: one droplet ({} nL) already adds {}{}, so nothing between {} and {} '
-                                    'can be pipetted. Use a more dilute stock or widen the range.'.format(
-                                        v.name, _fmt(self.droplet_nl), _fmt(step), unit, _fmt(v.low), _fmt(v.high)),
-                                    v.name))
+                                    'can be pipetted{}. Use a more dilute stock or widen the range.'.format(
+                                        v.name, _fmt(self.droplet_nl), _fmt(step), unit, _fmt(v.low), _fmt(v.high),
+                                        ' on top of the {}{} already in each sample'.format(_fmt(start), unit)
+                                        if start > 0 else ''), v.name))
             elif last - first + 1 < FEW_LEVELS:
                 issues.append(Issue('warning', '{}: only {} pipettable value(s) between {} and {}{} (one droplet adds '
                                     '{}). Use a more dilute stock for finer steps.'.format(
                                         v.name, last - first + 1, _fmt(v.low), _fmt(v.high), unit, _fmt(step)), v.name))
             return issues
         levels = np.asarray(v.levels, dtype=float)
+        below = levels[levels < start - margin]
+        if len(below):
+            return [Issue('error', '{}: the step {}{} cannot be made: {}. Raise or remove that step.'.format(
+                v.name, _fmt(below[0]), unit, already), v.name)]
         k = self.droplets(v, levels)
-        lost = levels[(k == 0) & (levels > 0)]
+        lost = levels[(k == 0) & (levels > start + margin)]
         if len(lost):
-            return [Issue('error', '{}: the step {}{} is less than half a droplet (one droplet adds {}{}), so it '
-                          'would become 0. Use a more dilute stock.'.format(
-                              v.name, _fmt(lost[0]), unit, _fmt(step), unit), v.name)]
+            return [Issue('error', '{}: the step {}{} is less than half a droplet{} (one droplet adds {}{}), so it '
+                          'would become {}{}. Use a more dilute stock.'.format(
+                              v.name, _fmt(lost[0]), unit,
+                              ' above the {}{} already in each sample'.format(_fmt(start), unit) if start > 0 else '',
+                              _fmt(step), unit, _fmt(start), '' if start == 0 else unit), v.name)]
         if len(np.unique(k)) < len(k):
             same = levels[np.flatnonzero(np.diff(k) == 0)[0]:][:2]
             return [Issue('error', '{}: the steps {} and {}{} would be the same number of droplets (one droplet adds '
@@ -209,10 +291,45 @@ class LiquidHandling:
                 v.name, changes, unit), v.name))
         return issues
 
+    def _check_held(self, v, unit, step, start, margin, already):
+        """A pipetted variable held at one value: only that value has to be pipettable."""
+        value = v.held_at
+        if value < start - margin:
+            return [Issue('error', '{}: it is held at {}{}, which cannot be made: {}.'.format(
+                v.name, _fmt(value), unit, already), v.name)]
+        if value > (start + v.stock) * (1 + TOLERANCE):
+            return [Issue('error', '{}: it is held at {}{}, above what the stock ({}{}) can reach. Use a more '
+                          'concentrated stock.'.format(v.name, _fmt(value), unit, _fmt(v.stock), unit), v.name)]
+        k = int(self.droplets(v, [value])[0])
+        if k == 0 and value > start + margin:
+            return [Issue('error', '{}: it is held at {}{}, less than half a droplet (one droplet adds {}{}). Use a '
+                          'more dilute stock.'.format(v.name, _fmt(value), unit, _fmt(step), unit), v.name)]
+        snapped = float(self.concentration(v, [k])[0])
+        if abs(snapped - value) > ROUNDING_NOTICE * abs(value):
+            return [Issue('warning', '{}: the value it is held at is rounded to whole droplets ({} -> {}{}).'.format(
+                v.name, _fmt(value), _fmt(snapped), unit), v.name)]
+        return []
+
     def check(self, variables):
         """Problems with pipetting these variables: errors block a round, warnings do not."""
         issues, extremes = [], {}
+        if self.reserved_ul > 0:
+            known = dict(self.reserved_concentrations or ())
+            numeric = [v.name for v in variables if v.numeric and is_pipetted(v)]
+            missing = [name for name in numeric if name not in known]
+            if missing:
+                return [Issue('error', 'Part of each sample ({} µL) is not added by the dispenser: give the '
+                              'concentration of every numeric variable inside it (0 if it has none). Missing: {}.'
+                              .format(_fmt(self.reserved_ul), ', '.join(missing)))]
+            unknown = [name for name in known if name not in numeric]
+            if unknown:
+                issues.append(Issue('warning', 'The {} µL the dispenser does not add lists {}, which {} not a pipetted '
+                                    'numeric variable: {} concentration is not used.'.format(
+                                        _fmt(self.reserved_ul), ', '.join(unknown),
+                                        'is' if len(unknown) == 1 else 'are', 'its' if len(unknown) == 1 else 'their')))
         for v in variables:
+            if v.numeric and not is_pipetted(v):
+                continue                        # held at a value and set by hand: nothing to pipette
             if v.numeric:
                 found = self._check_numeric(v)
                 issues += found
@@ -249,23 +366,25 @@ class LiquidHandling:
         return issues
 
     def summary(self, variables):
-        """One row per pipetted variable: the droplet step, how many values it allows and the volumes."""
+        """One row per pipetted variable: the droplet step, how many values it allows and the volumes
+        (with concentrations for the part the dispenser does not add, also what is already in the sample)."""
         rows = []
         for v in variables:
             if v.numeric:
                 if v.stock is None or v.low < 0:
                     continue
                 first, last = self._extremes(v)
-                count = max(last - first + 1, 0) if v.kind == 'continuous' else len(v.levels)
-                rows.append({'Variable': v.label, 'Stock': v.stock, 'One droplet adds': self.step(v),
-                             'Pipettable values': count,
+                count = 1 if v.held else max(last - first + 1, 0) if v.kind == 'continuous' else len(v.levels)
+                rows.append({'Variable': v.label, 'Stock': v.stock, 'Already in the sample': self.initial(v),
+                             'One droplet adds': self.step(v), 'Pipettable values': count,
                              'Volume at minimum (µL)': float(self.volume_ul(max(first, 0))),
                              'Volume at maximum (µL)': float(self.volume_ul(max(last, 0)))})
             elif v.volume_ul > 0:
                 k = self.category_droplets(v)
-                rows.append({'Variable': v.label, 'Stock': np.nan, 'One droplet adds': np.nan,
-                             'Pipettable values': len(v.categories),
+                rows.append({'Variable': v.label, 'Stock': np.nan, 'Already in the sample': np.nan,
+                             'One droplet adds': np.nan, 'Pipettable values': len(v.categories),
                              'Volume at minimum (µL)': float(self.volume_ul(k)),
                              'Volume at maximum (µL)': float(self.volume_ul(k))})
-        return pd.DataFrame(rows, columns=['Variable', 'Stock', 'One droplet adds', 'Pipettable values',
-                                           'Volume at minimum (µL)', 'Volume at maximum (µL)'])
+        columns = ['Variable', 'Stock'] + (['Already in the sample'] if self.reserved_concentrations else []) + [
+            'One droplet adds', 'Pipettable values', 'Volume at minimum (µL)', 'Volume at maximum (µL)']
+        return pd.DataFrame(rows, columns=columns)

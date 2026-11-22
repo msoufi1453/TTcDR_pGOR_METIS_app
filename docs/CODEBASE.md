@@ -104,16 +104,16 @@ campaign.save('round1.xlsx')      # fill in results, then Campaign.load(...) and
 
 | Module | Role |
 | --- | --- |
-| `variables.py` | `Continuous`, `Discrete` (1-100 steps; one step = fixed component), `Categorical` (with optional pipetted volume); validated on construction (`VariableError`) |
-| `liquid.py` | `LiquidHandling`: one droplet of stock `S` adds `S * d / (1000 * V)` to a `V` uL sample (`d` nL droplets, default 4); `check()` returns `Issue`s (errors block a round) |
-| `space.py` | `RecipeSpace`: one axis per variable (`_Interval`, `_DropletGrid`, `_Levels`, `_Categories`); `sample`, `lhs`, `snap`, `neighbors`, `features`, `embedding` |
+| `variables.py` | `Continuous`, `Discrete` (1-100 steps; one step = fixed component), `Categorical` (with optional pipetted volume); any of them can be held at one value in new recipes (`held_at`); validated on construction (`VariableError`) |
+| `liquid.py` | `LiquidHandling`: one droplet of stock `S` adds `S * d / (1000 * V)` to a `V` uL sample (`d` nL droplets, default 4); recipes fit the pipettable volume; concentrations inside the part not pipetted set each variable's starting value (`initial`); `check()` returns `Issue`s (errors block a round) |
+| `space.py` | `RecipeSpace`: one axis per variable (`_Interval`, `_DropletGrid`, `_Levels`, `_Categories`; `_Held` keeps a held variable at its value for new recipes while measured values keep theirs); `sample`, `lhs` (a Latin hypercube, spaced around `existing` recipes by the Morris-Mitchell score `spacing_score` and value swaps in `spread_out`), `snap`, `neighbors`, `features`, `embedding` |
 | `campaign.py` | `Campaign` (data table, rounds, propose, fit, predict, workbook I/O), `Proposal` (a round's recipes and predictions; `.climb()`), `Fitted` |
 | `models.py` | the model registry: only `tabpfn35` (8 estimators, device auto; 10,000 candidates with a GPU, 1,000 without); `register_model` adds others |
 | `batch.py` | the batch modules: distance penalty (radius 1-3 x the candidates' typical spacing), fantasy, both together |
 | `analysis.py` | PCA map, importance (R2 drop when a variable is shuffled), pairwise interactions, progress |
 | `workbook.py` | the Excel file: Experiments, Instructions, Metadata, State (JSON, read back on upload) |
 | `pipetting.py` | wells (96 per plate, `1A` = column 1 row A, filled by column), pipetting sheet (exact Decimal uL), iDOT protocol |
-| `day0.py` | reading data that predates the campaign, and guessing variables from it |
+| `day0.py` | reading data that predates the campaign, and guessing variables from it; the same file format for the concentrations in the part of each sample that is not pipetted; `typical_value` (the starting value of a held variable) |
 | `tutorial.py` | the Borkowski example and its simulated lab (distance-weighted mean of the 5 nearest measured recipes) |
 | `columns.py` | column names (Sample ID, Round, Data point, Replicate, Plate, Well, prediction columns) |
 
@@ -154,7 +154,7 @@ campaign.save('round1.xlsx')      # fill in results, then Campaign.load(...) and
 - **Click selection.** It only works on single-layer charts, so the PCA map draws
   climbing paths as dots.
 - **Tests and uploads.** Tests cannot drive uploads or the data editor: uploads go through
-  `inbox_workbook` / `inbox_day0`, and edits through `round_page.apply_edit`.
+  `inbox_workbook` / `inbox_day0` / `inbox_reserved`, and edits through `round_page.apply_edit`.
 
 ## 7. The benchmark (`metis_bench`)
 
@@ -216,6 +216,7 @@ The marker `tabpfn` needs the real TabPFN; `pytest -m "not tabpfn"` skips it.
 | `Failed to hardlink` / missing `RECORD` | repo inside OneDrive | move it out, or `uv sync --link-mode copy` |
 | `test_regression_legacy` fails | both checks fail: the environment drifted; only the live check fails: a code change altered v1 behaviour | re-sync from `uv.lock`; or find the code change |
 | `test_frozen` fails | `metrics.py` or `stats.py` edited | revert, or write an amendment and update `FROZEN.json` |
+| App error such as `unexpected keyword argument`, or "METIS was updated after this app started" | the code changed while the app was running; Streamlit reloads only `gui/`, so the old `metis` stays loaded | download what you need, stop the app (Ctrl+C) and start it again |
 | Upload says the State sheet was changed | the workbook's State sheet was edited | use the downloaded workbook; edit only results (and recipe values) |
 | "Fewer than 1 in 100 random recipes fit" | maxima too high for the pipettable volume | lower maxima or use stronger stocks (a larger sample alone does not help: the volumes grow with it) |
 | Long runs stall overnight | the laptop slept (Modern Standby) | keep it plugged in and awake; runs resume on wake |

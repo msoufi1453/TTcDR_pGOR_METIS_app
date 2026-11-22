@@ -83,9 +83,10 @@ def _day0_section(design):
         st.caption('Column "{}" was not made a variable: {}.'.format(column, reason))
     with st.expander('Preview'):
         st.dataframe(frame.head(20), hide_index=True, use_container_width=True)
-    st.toggle('Let the model choose round 1 from the day 0 data', key='f_use_day0',
-              help='On: round 1 is model-guided. Off: round 1 is a Latin hypercube; the day 0 data is still '
-                   'kept in the workbook as round 0 and used from round 2.')
+    st.toggle('Round 1 chosen by TabPFN (off: a Latin hypercube spaced around the day 0 data)', key='f_use_day0',
+              help='Off (the default): round 1 is a Latin hypercube, spread evenly over the design and placed away '
+                   'from the day 0 recipes; the model learns from the day 0 data from round 2. On: TabPFN learns '
+                   'from the day 0 data and chooses round 1 with the exploration/exploitation settings below.')
 
 
 def _data_summary(base):
@@ -97,7 +98,41 @@ def _data_summary(base):
     columns[3].metric('Best {} so far'.format(base.target), '–' if best is None else '{:.4g}'.format(best[base.target]))
 
 
-def _liquid_section():
+def _reserved_block(design):
+    """Upload of the concentrations inside the part of each sample the dispenser does not add."""
+    ss = st.session_state
+    sample, part = form.partial_sample()
+    st.markdown('**Concentrations in the {:g} µL the dispenser does not add**'.format(part))
+    warning = texts.RESERVED_WARNING.format(part='{:g}'.format(part), sample='{:g}'.format(sample),
+                                            example='{:.4g}'.format(20 * part / sample))
+    st.warning(warning)
+    left, right = st.columns([3, 1])
+    upload = left.file_uploader('Upload the concentrations in the {:g} µL'.format(part), type=['csv', 'xlsx'],
+                                key='u_reserved_{}'.format(ss.uploads), help=texts.RESERVED_FORMAT)
+    if upload is not None and ss.get('reserved_file_id') != upload.file_id:
+        ss.reserved_file_id = upload.file_id
+        ss.inbox_reserved = (upload.name, upload.getvalue())
+        st.rerun()
+    right.download_button('Download a template', day0.concentrations_template(design.variables).encode('utf-8-sig'),
+                          file_name='concentrations_in_the_non_pipetted_volume.csv', mime='text/csv',
+                          key='d_reserved_template', help=warning.replace('**', ''), use_container_width=True)
+    for error in (ss.reserved_error, design.reserved_error):
+        if error:
+            st.error(error)
+    if design.reserved is not None and ss.f_reserved_file is not None:
+        numeric = [v for v in design.variables if v.numeric and v.name in design.reserved]
+        st.dataframe(pd.DataFrame({
+            'Variable': [v.label for v in numeric],
+            'In the {:g} µL (uploaded)'.format(part): [design.reserved[v.name] for v in numeric],
+            'In the {:g} µL sample'.format(sample): [design.reserved[v.name] * part / sample for v in numeric]}),
+            hide_index=True, use_container_width=True)
+        if design.reserved_ignored:
+            st.caption('Not variables, so not used: {}.'.format(', '.join(design.reserved_ignored)))
+        st.button('Remove these concentrations', key='b_remove_reserved', on_click=state.remove_reserved)
+    st.caption(texts.RESERVED_RECORD)
+
+
+def _liquid_section(design):
     ss = st.session_state
     st.subheader('Liquid handling')
     st.toggle('I am using liquid handling (a droplet dispenser)', key='f_lh',
@@ -121,6 +156,8 @@ def _liquid_section():
     st.caption('Enter each stock concentration in the same unit as that variable\'s values (units may differ '
                'between variables, but keep them the same from round to round). To include a fixed component '
                'that the dispenser adds, such as an extract, add a discrete variable with one step.')
+    if form.partial_sample():
+        _reserved_block(design)
 
 
 def _variables_section(known):
@@ -152,6 +189,7 @@ def _issues_section(design, campaign, message):
             st.dataframe(table, hide_index=True, use_container_width=True,
                          column_config={'One droplet adds': st.column_config.NumberColumn(format='%.4g'),
                                         'Stock': st.column_config.NumberColumn(format='%.4g'),
+                                        'Already in the sample': st.column_config.NumberColumn(format='%.4g'),
                                         'Volume at minimum (µL)': st.column_config.NumberColumn(format='%.3f'),
                                         'Volume at maximum (µL)': st.column_config.NumberColumn(format='%.3f')})
             share = campaign.space().feasible_fraction()
@@ -160,15 +198,34 @@ def _issues_section(design, campaign, message):
     return not any(i.blocking for i in issues)
 
 
+def _day0_results():
+    """Rows with a result in the uploaded day 0 data (0 without an upload)."""
+    ss = st.session_state
+    if ss.day0 is None or ss.get('f_day0_target') not in ss.day0['frame'].columns:
+        return 0
+    return int(pd.to_numeric(ss.day0['frame'][ss.f_day0_target], errors='coerce').notna().sum())
+
+
+def is_guided():
+    """Whether the next round is chosen by the model (the sliders and modules) or is a Latin hypercube.
+
+    Decided by the data and the round 1 switch only, never by how far the form is filled in,
+    so the screen does not change between the two while the user types. A continued
+    campaign is model-guided; a new one is a hypercube unless TabPFN is switched on for
+    round 1 and the day 0 data has at least two results.
+    """
+    ss = st.session_state
+    if ss.base is not None:
+        return len(ss.base.measured) >= 2
+    return bool(ss.f_use_day0) and _day0_results() >= 2
+
+
 def _strategy_section(campaign, guided):
     ss = st.session_state
     st.subheader('Exploration and exploitation')
-    low = 0.5 if ss.base is not None else 0.0        # a running campaign: between 0.5 and 1
-    if ss.f_exploit < low:
-        ss.f_exploit = low
     if not guided:
-        st.info(texts.LATIN_HYPERCUBE)
-    st.slider('Exploitation ratio (0 = explore, 1 = exploit)', min_value=low, max_value=1.0, step=0.05, key='f_exploit',
+        st.info(texts.LATIN_HYPERCUBE_DAY0 if ss.day0 is not None else texts.LATIN_HYPERCUBE)
+    st.slider('Exploitation ratio (0 = explore, 1 = exploit)', min_value=0.0, max_value=1.0, step=0.05, key='f_exploit',
               disabled=not guided, help=texts.EXPLOIT_HELP)
     default = campaign.default_exploitation() if campaign is not None else 0.5
     st.caption(texts.EXPLOIT_DEFAULT.format(default))
@@ -244,10 +301,10 @@ def _form(design, campaign, message):
     size[0].number_input('Recipes per round', min_value=1, max_value=MAX_SAMPLES, step=1, key='f_samples')
     size[1].number_input('Replicates of each recipe', min_value=1, max_value=MAX_REPLICATES, step=1,
                          key='f_replicates', help='Each replicate is its own well and its own row of results.')
-    _liquid_section()
+    _liquid_section(design)
     _variables_section(known_columns())
     ready = _issues_section(design, campaign, message)
-    guided = (campaign is not None and len(campaign.measured) >= 2 and (base is not None or bool(ss.f_use_day0)))
+    guided = is_guided()
     _strategy_section(campaign, guided)
     _advanced_section(guided)
     number = campaign.next_round if campaign is not None else (base.next_round if base is not None else 1)

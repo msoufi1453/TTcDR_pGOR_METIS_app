@@ -21,6 +21,7 @@ import pandas as pd
 
 from ..idot import idot_builder
 from . import columns
+from .liquid import is_pipetted
 from .variables import VariableError
 
 ROWS = 'ABCDEFGH'
@@ -103,8 +104,16 @@ def pipetting_plan(rows, variables, liquid):
         volumes[name] = droplets
 
     for v in variables:
-        if v.numeric:
+        if v.held and not is_pipetted(v):
+            value = '{}{}'.format(_number(v.held_at), ' ' + v.unit if v.unit else '') if v.numeric else v.held_at
+            notes.append('{} is not pipetted: every well gets {}, set by hand.'.format(v.name, value))
+        elif v.numeric:
             k = pd.Series(liquid.droplets(v, rows[v.name].to_numpy(dtype=float)), index=rows.index)
+            if (k < 0).any():
+                worst = rows.loc[k.idxmin()]
+                raise VariableError('Sample {}: {} is {}, below the {} already in each sample from the volume the '
+                                    'dispenser does not add.'.format(worst[columns.ID], v.name, _number(worst[v.name]),
+                                                                     _number(liquid.initial(v))))
             add(liquid_name(v), k)
             used += k
         elif v.volume_ul > 0:
@@ -123,6 +132,11 @@ def pipetting_plan(rows, variables, liquid):
     if liquid.reserved_ul > 0:
         notes.append('Each sample is {} µL: {} µL from this table and {} µL that the dispenser does not add.'.format(
             _number(liquid.sample_volume_ul), _number(liquid.pipettable_ul), _number(liquid.reserved_ul)))
+        present = ['{} {}{}'.format(v.name, _number(liquid.initial(v)), ' ' + v.unit if v.unit else '')
+                   for v in variables if v.numeric and liquid.initial(v) > 0]
+        if present:
+            notes.append('That {} µL already gives {} in each sample; this table adds the rest.'.format(
+                _number(liquid.reserved_ul), ', '.join(present)))
     filled = float(liquid.volume_ul(liquid.budget))
     if filled < liquid.pipettable_ul - 1e-9:
         notes.append('Whole {} nL droplets cannot make exactly {} µL: each well gets {} µL from this table.'.format(

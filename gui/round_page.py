@@ -167,8 +167,11 @@ def _editor(rnd, variant):
     campaign, table = rnd['campaign'], rnd['tables'][variant]
     choices = campaign.space().choices()
     config = {col.POINT: st.column_config.NumberColumn(col.POINT, format='%d')}
+    held = [v.name for v in campaign.variables if v.held]
     for v in campaign.variables:
-        if choices[v.name] is not None:
+        if v.held:
+            config[v.name] = st.column_config.Column(v.label + ' (held)', help='Held at one value in new recipes.')
+        elif choices[v.name] is not None:
             config[v.name] = st.column_config.SelectboxColumn(v.label, options=choices[v.name], required=True)
         else:
             config[v.name] = st.column_config.NumberColumn(v.label, min_value=v.low, max_value=v.high,
@@ -179,7 +182,8 @@ def _editor(rnd, variant):
     shown = table.copy()
     shown.insert(0, col.ID, campaign.next_sample_id + shown[col.POINT] - 1)          # as the workbook will number them
     config[col.ID] = st.column_config.NumberColumn(col.ID, format='%d')
-    return st.data_editor(shown, column_config=config, disabled=[col.ID, col.POINT] + predictions, hide_index=True,
+    return st.data_editor(shown, column_config=config, disabled=[col.ID, col.POINT] + predictions + held,
+                          hide_index=True,
                           column_order=[col.ID, col.POINT] + predictions + campaign.names,    # predictions in view
                           use_container_width=True, num_rows='fixed', height=insight.table_height(len(table)),
                           key='e_recipes_{}_{}'.format(variant, rnd['version']))

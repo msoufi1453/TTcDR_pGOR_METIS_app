@@ -2,16 +2,24 @@
 
 A table with one column per variable and one for the measured value. Every measurement
 is a row; replicates of a recipe are rows with the same recipe and their own value.
+
+The same file format, without the measured value and with one row, gives the
+concentrations inside the part of each sample the dispenser does not add
+(``concentrations_template`` and ``read_concentrations``).
 """
+import collections
 import csv
 import io
+import math
 import re
 
+import numpy as np
 import pandas as pd
 
 from .campaign import as_number
+from .liquid import is_pipetted
 from .space import clean_category
-from .variables import MAX_LEVELS, Categorical, Continuous, Discrete
+from .variables import MAX_LEVELS, Categorical, Continuous, Discrete, VariableError
 
 MAX_DISCRETE = 10           # a numeric column with at most this many distinct values is read as discrete
 _HEADER = re.compile(r'^(?P<name>.*\S)\s*\((?P<unit>[^()]*)\)$')
@@ -49,6 +57,16 @@ def _column_numbers(values):
         if number is not None:
             numbers.append(number)
     return numbers
+
+
+def typical_value(values, numeric):
+    """The value a column usually has: the median of its numbers (``numeric``), else its most common
+    entry. None when it has no value. Used as the starting value of a variable that is held."""
+    if numeric:
+        numbers = _column_numbers(values)
+        return float(np.median(numbers)) if numbers else None
+    texts = [t for t in (clean_category(v) for v in values) if t]
+    return collections.Counter(texts).most_common(1)[0][0] if texts else None
 
 
 def numeric_columns(frame):
@@ -111,3 +129,58 @@ def template(variables=(), target='Result'):
         writer.writerow(['{:g}'.format(x) if not isinstance(x, str) else x
                          for x in (_example(v, k) for v in variables)] + [result])
     return buffer.getvalue()
+
+
+# --------------------------------------------------------------------------- the part not pipetted
+def concentrations_template(variables=()):
+    """A CSV for the concentrations inside the part of each sample the dispenser does not add:
+    the day 0 header of the numeric variables the dispenser adds (no measured value; categories
+    have no concentration; a held variable set by hand is left out) and one empty row to fill in.
+    Without such variables yet, a made-up one shows the layout."""
+    numeric = [v for v in variables if v.numeric and is_pipetted(v)] or [Continuous('Mg-glutamate', 0, 10, unit='mM')]
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator='\n')
+    writer.writerow([v.label for v in numeric])
+    writer.writerow([''] * len(numeric))
+    return buffer.getvalue()
+
+
+def read_concentrations(frame, variables):
+    """The concentration of every pipetted numeric variable inside the part of each sample the
+    dispenser does not add, from a table in the format of ``concentrations_template`` (read with
+    ``read_table``): exactly one row, a number of 0 or more for each such variable, and the
+    variable's unit if the header gives one. Returns ``(concentrations, ignored)``:
+    ``{variable name: value}`` and the other columns. Raises ``VariableError`` with the reason."""
+    if len(frame) != 1:
+        raise VariableError('the file needs exactly one row of concentrations below the header, not {}.'.format(
+            len(frame)))
+    columns = {}
+    for column in frame.columns:
+        name, unit = split_header(column)
+        name = ' '.join(name.split())
+        if name in columns:
+            raise VariableError('two columns are called "{}".'.format(name))
+        columns[name] = (column, unit)
+    numeric = [v for v in variables if v.numeric and is_pipetted(v)]
+    missing = [v.label for v in numeric if v.name not in columns]
+    if missing:
+        raise VariableError('there is no column for {}. Download the template again for the variables as they are '
+                            'now.'.format(', '.join(missing)))
+    concentrations = {}
+    for v in numeric:
+        column, unit = columns[v.name]
+        if unit and unit != v.unit:
+            raise VariableError('{} is in {} in the file but in {} in the variables.'.format(
+                v.name, unit, v.unit or 'no unit'))
+        value = frame[column].iloc[0]
+        try:
+            number = as_number(value)
+        except (TypeError, ValueError):
+            raise VariableError('{}: "{}" is not a number.'.format(v.name, value)) from None
+        if number is None:
+            raise VariableError('{} has no value: enter 0 if that liquid contains none of it.'.format(v.name))
+        if not (math.isfinite(number) and number >= 0):
+            raise VariableError('{}: a concentration cannot be negative.'.format(v.name))
+        concentrations[v.name] = number
+    names = {v.name for v in numeric}
+    return concentrations, [column for name, (column, _) in columns.items() if name not in names]

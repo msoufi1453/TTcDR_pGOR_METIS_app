@@ -3,9 +3,9 @@ from dataclasses import dataclass, field
 
 import streamlit as st
 
-from metis.campaign import MAX_LEVELS, Categorical, Continuous, Discrete, LiquidHandling, VariableError
+from metis.campaign import MAX_LEVELS, Categorical, Continuous, Discrete, LiquidHandling, VariableError, day0
 
-from . import state
+from . import state, texts
 
 PER_LINE = 6            # value boxes of a discrete or categorical variable per line
 
@@ -17,6 +17,9 @@ class Design:
     liquid: LiquidHandling = None
     fill: dict = field(default_factory=dict)        # value in the data so far, for variables that are new
     problems: list = field(default_factory=list)
+    reserved: dict = None                           # concentrations inside the part the dispenser does not add
+    reserved_ignored: list = field(default_factory=list)    # their file's columns that are not numeric variables
+    reserved_error: str = None                      # why that file cannot be used
 
     @property
     def ready(self):
@@ -52,6 +55,24 @@ def _past_value(r, kind, name, column):
         _number('Value in the data so far', _key(r, 'past'), column, help=help_text)
 
 
+def _hold_line(r, kind):
+    """The switch that holds a variable at one value in new recipes, and that value."""
+    ss = st.session_state
+    left, right, _ = st.columns([2.4, 2.2, 4.4])
+    left.toggle('Hold at one value in new recipes', key=_key(r, 'hold'), on_change=state.prefill_held, args=(r,),
+                help=texts.HOLD_HELP)
+    if not ss.get(_key(r, 'hold')):
+        return
+    if kind == 'categorical':
+        n = int(ss.get(_key(r, 'n')) or state.DEFAULT_STEPS)
+        options = [c for c in ((ss.get(_key(r, 'c{}'.format(k))) or '').strip() for k in range(n)) if c]
+        if ss.get(_key(r, 'held')) not in options:
+            ss[_key(r, 'held')] = None              # not drawn yet in this run, so it may still be reset
+        right.selectbox('Value in new recipes', options, index=None, key=_key(r, 'held'), placeholder='Choose one')
+    else:
+        _number('Value in new recipes', _key(r, 'held'), right)
+
+
 def variable_row(r, position, liquid_on, known_columns):
     """Draw one variable row. ``known_columns``: columns of the data so far (None without data)."""
     ss = st.session_state
@@ -65,6 +86,8 @@ def variable_row(r, position, liquid_on, known_columns):
         name = (ss.get(_key(r, 'name')) or '').strip()
         is_new = known_columns is not None and bool(name) and name not in known_columns
         stock_help = 'Concentration of the stock you pipette from, in the same unit as the values.'
+        if ss.get(_key(r, 'hold')):
+            stock_help += ' Leave it empty if you set this held variable by hand.'
         if kind == 'continuous':
             widths = [2.6, 1.0, 1.5, 1.5] + ([2.2] if liquid_on else []) + ([2] if is_new else [])
             columns = st.columns(widths)
@@ -76,6 +99,7 @@ def variable_row(r, position, liquid_on, known_columns):
                 _number('Stock concentration', _key(r, 'stock'), columns[4], min_value=0.0, help=stock_help)
             if is_new:
                 _past_value(r, kind, name, columns[-1])
+            _hold_line(r, kind)
             return
         count_label = 'Steps' if kind == 'discrete' else 'Categories'
         widths = ([1.1, 2.8] + ([1.0] if kind == 'discrete' else []) + ([2.2] if liquid_on else [])
@@ -97,6 +121,7 @@ def variable_row(r, position, liquid_on, known_columns):
         if is_new:
             _past_value(r, kind, name, columns[-1])
         _value_boxes(r, n, kind == 'discrete')
+        _hold_line(r, kind)
 
 
 def _read_row(r, position, liquid_on, known_columns, design):
@@ -128,16 +153,21 @@ def _read_row(r, position, liquid_on, known_columns, design):
             problems.append('{}: fill in all {} categories.'.format(label, n))
     if not name:
         problems.append('Variable {}: enter a name.'.format(position))
-    if liquid_on and kind != 'categorical' and not stock:
+    hold = bool(ss.get(_key(r, 'hold')))
+    held = ss.get(_key(r, 'held')) if hold else None
+    if hold and (held is None or str(held).strip() == ''):
+        problems.append('{}: enter the value it keeps in new recipes.'.format(label))
+    if liquid_on and kind != 'categorical' and not stock and not hold:
         problems.append('{}: enter the stock concentration.'.format(label))
     if not problems:
         try:
             if kind == 'continuous':
-                variable = Continuous(name, low, high, unit=unit, stock=stock)
+                variable = Continuous(name, low, high, unit=unit, stock=stock or None, held_at=held)
             elif kind == 'discrete':
-                variable = Discrete(name, values, unit=unit, stock=stock)
+                variable = Discrete(name, values, unit=unit, stock=stock or None, held_at=held)
             else:
-                variable = Categorical(name, values, volume_ul=ss.get(_key(r, 'volume')) or 0.0 if liquid_on else 0.0)
+                variable = Categorical(name, values, volume_ul=ss.get(_key(r, 'volume')) or 0.0 if liquid_on else 0.0,
+                                       held_at=held)
         except VariableError as error:
             problems.append(str(error))
     if not problems and known_columns is not None and name not in known_columns:
@@ -151,19 +181,53 @@ def _read_row(r, position, liquid_on, known_columns, design):
         design.variables.append(variable)
 
 
+def partial_sample():
+    """``(sample volume, volume not pipetted)`` in µL when liquid handling is on and the pipettable
+    volume is below the sample volume; None otherwise."""
+    ss = st.session_state
+    if not ss.f_lh or ss.f_pipettable is None or not ss.f_volume:
+        return None
+    sample, pipettable = float(ss.f_volume), float(ss.f_pipettable)
+    if not 0 < pipettable < sample * (1 - 1e-9):        # LiquidHandling treats the rest as the whole sample
+        return None
+    return sample, sample - pipettable
+
+
+def _read_reserved(design):
+    """The uploaded concentrations of the part not pipetted, checked against the form's variables
+    (on every run, so a variable added after the upload is caught). None, with a problem, if unusable."""
+    ss = st.session_state
+    part = partial_sample()[1]
+    upload = ss.f_reserved_file
+    if upload is None:
+        design.problems.append('Upload the concentrations in the {:g} µL that the dispenser does not add (under '
+                               'Liquid handling).'.format(part))
+        return None
+    try:
+        design.reserved, design.reserved_ignored = day0.read_concentrations(upload['frame'], design.variables)
+    except VariableError as error:
+        design.reserved_error = 'The concentrations from {} cannot be used: {}'.format(upload['name'], error)
+        design.problems.append('Fix the concentrations in the {:g} µL that the dispenser does not add (under '
+                               'Liquid handling).'.format(part))
+        return None
+    return design.reserved
+
+
 def read(known_columns=None):
     """The form as a ``Design``. ``known_columns``: the columns of the data so far (None without data)."""
     ss = st.session_state
     design = Design()
-    if ss.f_lh:
-        try:
-            design.liquid = LiquidHandling(sample_volume_ul=ss.f_volume, droplet_nl=ss.f_droplet,
-                                           diluent=ss.f_diluent, pipettable_volume_ul=ss.f_pipettable)
-        except VariableError as error:
-            design.problems.append(str(error))
     for position, r in enumerate(ss.rows, start=1):
         _read_row(r, position, bool(ss.f_lh), known_columns, design)
     names = [v.name.lower() for v in design.variables]
     for name in sorted({n for n in names if names.count(n) > 1}):
         design.problems.append('Two variables are called "{}".'.format(name))
+    if ss.f_lh:
+        reserved = _read_reserved(design) if partial_sample() else None
+        try:
+            design.liquid = LiquidHandling(sample_volume_ul=ss.f_volume, droplet_nl=ss.f_droplet,
+                                           diluent=ss.f_diluent, pipettable_volume_ul=ss.f_pipettable,
+                                           reserved_concentrations=reserved)
+        except VariableError as error:
+            design.problems.append(str(error))
     return design

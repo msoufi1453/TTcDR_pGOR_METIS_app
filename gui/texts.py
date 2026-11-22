@@ -8,6 +8,13 @@ LATIN_HYPERCUBE = ('**This round is not chosen by a model: there is no data to l
                    'slices as there are recipes and every slice is used once, so no region is left out. The ratio '
                    'below takes effect from the first model-guided round.')
 
+LATIN_HYPERCUBE_DAY0 = ('**This round is a Latin hypercube spaced around your day 0 data.** Its recipes are spread '
+                        'evenly over the whole design (each variable\'s range is cut into as many slices as there are '
+                        'recipes and every slice is used once) and placed away from the day 0 recipes, so they cover '
+                        'what the day 0 data did not. The model learns from the day 0 data from round 2; the ratio '
+                        'below takes effect then. To let TabPFN choose round 1 instead, use the switch under the day '
+                        '0 data.')
+
 EXPLOIT_HELP = ('Each candidate recipe is scored as ratio x predicted result + (1 - ratio) x uncertainty. 0 picks the '
                 'recipes the model is least sure about (explore), 1 the ones it predicts to be best (exploit).')
 
@@ -25,6 +32,30 @@ FANTASY_HELP = ('Recipes are picked one by one: after each pick the model preten
 HILL_HELP = ('The random candidates rarely include the very best recipe. Hill-climbing starts from the best-scoring '
              'candidates and changes one variable by one step at a time while the score improves. Switch it off to '
              'go back to the recipes chosen without it.')
+
+HOLD_HELP = ('For a variable you cannot reliably change (an extract batch, a temperature): every new recipe keeps the '
+             'value you enter, while the model still learns from the values it had in the data. The candidate '
+             'recipes, the Latin hypercube and hill-climbing leave it alone. The value starts as the one in the most '
+             'recent data. With liquid handling, give a stock to have the dispenser add it; leave the stock empty if '
+             'you set it by hand.')
+
+RESTART = ('**METIS was updated after this app started.** Streamlit reloads only the app\'s screens, so the old and '
+           'new code are mixed and errors can appear until you restart. Download any workbook you need, then stop '
+           'the app (Ctrl+C in the window that runs it) and start it again: '
+           '`.venv\\Scripts\\python -m streamlit run gui/app.py`.')
+
+RESERVED_WARNING = ('**Enter the concentrations inside the {part} µL that the dispenser does not add** (that '
+                    'liquid\'s own recipe), **not** the concentrations they reach in the finished {sample} µL sample. '
+                    'The app dilutes them: for example 20 mM in the {part} µL gives {example} mM in the {sample} µL '
+                    'sample.')
+
+RESERVED_FORMAT = ('A CSV or Excel file in the format of the day 0 template, without the result column: one column per '
+                   'numeric variable (name and unit as in the variables) and one row of concentrations. Enter 0 for a '
+                   'variable that this liquid does not contain.')
+
+RESERVED_RECORD = ('If this liquid also holds things that are not variables (enzymes, an energy mix, ...) and you '
+                   'change or drop it later, add a categorical variable (pipetted volume 0) that records which liquid '
+                   'each round used, so the model can tell those rounds apart.')
 
 ROUNDING = ('Liquid handling is on, so concentrations are rounded to what can be pipetted: a whole number of droplets '
             'of the stock. A value you type is rounded straight away, and a change that would not fit the sample '
@@ -57,25 +88,26 @@ with a real study: Borkowski et al. (2020) optimised a cell-free reaction buffer
 
 * **Day 0 data** is what you have measured before the campaign. Here it is the study's first plate: 99 recipes
   with their yield. *Download a template* shows the file format: one column per variable, one for the result,
-  and one row per measurement (replicates are extra rows). You can start without day 0 data; round 1 is then a
-  Latin hypercube instead of a model's choice.
+  and one row per measurement (replicates are extra rows). Round 1 is a Latin hypercube spaced around these 99
+  recipes, so it covers what plate 1 did not; the model learns from them from round 2. (The switch under the
+  day 0 data lets TabPFN choose round 1 instead.)
 * **Recipes per round** and **replicates**: 10 recipes, each measured once.
 * **Variables**: each row is one thing a recipe can change. All 11 are *discrete* here (four concentrations
   each). *Continuous* takes a minimum and a maximum; *categorical* takes names (a strain, a promoter).
 * **Liquid handling** is on: every variable has a stock concentration, and the app keeps each recipe pipettable
   and inside the 10 µL sample. The stocks here are made up for the tutorial (25 x the highest step).
-* **Exploration / exploitation** is at the recommended 0.5 for the first model-guided round.
+* **Exploration / exploitation** applies from the first model-guided round (round 2), at the recommended 0.5.
 
-Nothing needs changing. Scroll down and press **Generate round 1 data**. TabPFN takes about a minute without a
-GPU.
+Nothing needs changing. Scroll down and press **Generate round 1 data**.
 '''
 
 TUTORIAL_ROUND = '''
 **Tutorial, step 2 of 3: the proposed round.**
 
-* **Recipes**: the 10 recipes to run, with the model's predicted yield and the range it expects 80% of
-  measurements to fall in. Change any cell: the prediction updates. Try the **Hill-climbing** switch to see the
-  recipes move and switch it off to go back.
+* **Recipes**: the 10 recipes to run. Change any cell to adjust a recipe. In model-guided rounds (round 2 on)
+  each recipe also has the model's predicted yield and the range it expects 80% of measurements to fall in,
+  which update when you change a cell, and a **Hill-climbing** switch moves the recipes to better-scoring ones
+  (switch it off to go back).
 * **Pipetting information**: the volume of every stock for every well, as a table, a CSV and an iDOT protocol.
 * **PCA map**: the proposed recipes in green among the measured ones (darker = higher yield).
 * **Progress**, **Importance**, **Interactions**: what the data and the model say so far.
@@ -89,7 +121,9 @@ TUTORIAL_NEXT = '''
 **Tutorial, step 3 of 3: continue the campaign.** This is the screen you get after uploading a filled-in workbook
 under *Continue a campaign*. The simulated results of round {last} are in; the tabs above show them.
 
-* The ratio now defaults to **{exploit:.1f}** (the tuned schedule) and can be set between 0.5 and 1.
+* From now on TabPFN chooses the rounds, learning from every result so far (about a minute per round without a
+  GPU).
+* The ratio now defaults to **{exploit:.1f}** (the tuned schedule) and can be set between 0 and 1.
 * **Distance penalty** and **Fantasy batch** keep a round from being near-copies of one recipe.
 * You can change the variables for the coming rounds: widen a range, add a step, add or remove a variable.
 

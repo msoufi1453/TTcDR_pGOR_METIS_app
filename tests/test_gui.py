@@ -4,6 +4,7 @@ The client cannot drive file uploaders or the editable table, so uploads are han
 the way the uploaders do it (``inbox_workbook``, ``inbox_day0`` in the session state) and
 table edits are tested through ``round_page.apply_edit``.
 """
+import numpy as np
 import pytest
 
 pytest.importorskip('streamlit')
@@ -13,7 +14,7 @@ from metis.campaign import Campaign, tutorial  # noqa: E402
 from metis.campaign import columns as col  # noqa: E402
 
 from .helpers import register_fast_model  # noqa: E402
-from .test_campaign_api import lab, measured_campaign  # noqa: E402
+from .test_campaign_api import back_calculated, lab, measured_campaign, round_rows  # noqa: E402
 
 FAST = register_fast_model()
 FAST_LABEL = 'Fast test model'
@@ -56,6 +57,21 @@ def new_campaign_with_three_variables(at):
     ok(at.button(key='b_add').click().run())
     fill_row(at, at.session_state['rows'][2], 'Categorical', 'Promoter', n=2, c0='T7', c1='T3')
     return ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
+
+
+def test_a_library_update_asks_for_a_restart():
+    import metis
+    at = start()
+    assert not any('METIS was updated after this app started' in w.value for w in at.warning)
+    loaded = metis._app_loaded_at
+    metis._app_loaded_at = 0.0                  # as if every file changed after the app had loaded the library
+    try:
+        ok(at.run())
+        assert any('METIS was updated after this app started' in w.value for w in at.warning)
+    finally:
+        metis._app_loaded_at = loaded
+    ok(at.run())
+    assert not any('METIS was updated after this app started' in w.value for w in at.warning)
 
 
 def test_home_has_one_main_button_and_two_below():
@@ -166,7 +182,7 @@ def test_continue_needs_every_result_then_guides_the_next_round():
     assert [tab.label for tab in at.tabs] == ['Round settings', 'PCA map', 'Progress', 'Importance', 'Interactions']
     assert len(at.session_state['rows']) == 3 and at.number_input(key='f_samples').value == 12
     slider = at.slider(key='f_exploit')
-    assert (slider.value, slider.min, slider.max, slider.disabled) == (0.5, 0.5, 1.0, False)
+    assert (slider.value, slider.min, slider.max, slider.disabled) == (0.5, 0.0, 1.0, False)
     assert at.toggle(key='f_penalty_on').value is False and at.toggle(key='f_fantasy').value is False
     at.toggle(key='f_penalty_on').set_value(True)
     at.toggle(key='f_fantasy').set_value(True)
@@ -239,25 +255,39 @@ def test_day0_data_makes_the_variables_and_guides_round_one():
     assert at.text_input(key='row{}_unit'.format(rows[0])).value == 'mM'
     assert any('"Run" was not made a variable' in c.value for c in at.caption)
     assert sorted(w.value for w in at.warning) == ['K: enter the stock concentration.', 'Mg: enter the stock concentration.']
+
+    def screen():
+        """What the strategy part of the screen shows: (hypercube message, slider disabled, modules shown)."""
+        return (any('Latin hypercube spaced around your day 0 data' in i.value for i in at.info),
+                at.slider(key='f_exploit').disabled, 'f_penalty_on' in keys(at.toggle))
+
+    assert at.toggle(key='f_use_day0').value is False and screen() == (True, True, False)   # default: the hypercube
     at.number_input(key='row{}_stock'.format(rows[0])).set_value(500.0)
     at.number_input(key='row{}_stock'.format(rows[1])).set_value(4000.0)
     ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
-    assert not at.warning and not at.slider(key='f_exploit').disabled and at.slider(key='f_exploit').min == 0.0
-    assert [tab.label for tab in at.tabs][0] == 'Round settings' and at.toggle(key='f_use_day0').value is True
+    assert not at.warning and screen() == (True, True, False)           # completing the form changes nothing
+    assert [tab.label for tab in at.tabs][0] == 'Round settings'
     ok(at.button(key='b_generate').click().run())
     rnd = at.session_state['round']
-    assert rnd['proposal'].guided and rnd['proposal'].round == 1
+    assert not rnd['proposal'].guided and rnd['proposal'].round == 1
+    assert rnd['proposal'].settings['spaced_around_recipes'] == 7        # 8 rows, one replicate pair
     campaign = rnd['campaign']
     assert campaign.rounds == [0] and campaign.data[col.ID].tolist() == [1, 1, 2, 3, 4, 5, 6, 7]      # a replicate pair
+    space = campaign.space()
+    day0_keys = set(space.keys(space.encode(campaign.data[campaign.names])))
+    assert not day0_keys & set(space.keys(space.encode(rnd['tables']['plain'])))   # no day 0 recipe repeated
     loaded = Campaign.from_workbook(rnd['staged']['plain']['workbook'], require_results=False)
-    assert loaded.rounds == [0, 1] and len(loaded.pending) == 10 and loaded.target == 'sfGFP'
+    assert loaded.rounds == [0, 1] and loaded.target == 'sfGFP' and len(loaded.pending) == len(rnd['tables']['plain'])
 
-    ok(at.button(key='b_back').click().run())                            # the same data, round 1 as a Latin hypercube
-    ok(at.toggle(key='f_use_day0').set_value(False).run())
-    assert at.slider(key='f_exploit').disabled
+    ok(at.button(key='b_back').click().run())                            # the same data, round 1 chosen by TabPFN
+    ok(at.toggle(key='f_use_day0').set_value(True).run())
+    assert screen() == (False, False, True) and at.slider(key='f_exploit').min == 0.0
+    ok(at.number_input(key='row{}_stock'.format(rows[1])).set_value(None).run())
+    assert screen() == (False, False, True) and at.button(key='b_generate').disabled    # still the model, but blocked
+    ok(at.number_input(key='row{}_stock'.format(rows[1])).set_value(4000.0).run())
     ok(at.button(key='b_generate').click().run())
     rnd = at.session_state['round']
-    assert not rnd['proposal'].guided and rnd['campaign'].rounds == [0]
+    assert rnd['proposal'].guided and rnd['campaign'].rounds == [0] and len(rnd['tables']['plain']) == 10
 
     ok(at.button(key='b_back').click().run())
     ok(at.button(key='b_remove_day0').click().run())
@@ -277,19 +307,21 @@ def test_tutorial_runs_two_rounds_with_the_simulated_lab():
     ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
     ok(at.button(key='b_generate').click().run())
     rnd = at.session_state['round']
-    assert rnd['proposal'].guided and rnd['proposal'].round == 1 and len(rnd['tables']['plain']) == 10
+    assert not rnd['proposal'].guided and rnd['proposal'].round == 1 and len(rnd['tables']['plain']) == 10
+    assert rnd['proposal'].settings['spaced_around_recipes'] == 99       # plate 1's recipes, all distinct
     assert 'step 2 of 3' in at.expander[0].markdown[0].value and 'b_simulate' in keys(at.button)
     ok(at.button(key='b_simulate').click().run())
     base = at.session_state['base']
     assert at.session_state['page'] == 'setup' and at.session_state['mode'] == 'tutorial'
     assert base.rounds == [0, 1] and len(base.data) == 109 and not len(base.pending)
     assert len(at.session_state['rows']) == 11 and 'step 3 of 3' in at.expander[0].markdown[0].value
-    assert at.slider(key='f_exploit').value == 1.0 and at.slider(key='f_exploit').min == 0.5
+    assert at.slider(key='f_exploit').value == 0.5 and at.slider(key='f_exploit').min == 0.0    # first model round
+    assert not at.slider(key='f_exploit').disabled and 'f_penalty_on' in keys(at.toggle)
     assert at.button(key='b_generate').label == 'Generate round 2 data' and not at.button(key='b_generate').disabled
     assert at.metric[0].value == '1' and at.metric[2].value == '109'
     ok(at.button(key='b_generate').click().run())
     rnd = at.session_state['round']
-    assert rnd['proposal'].round == 2 and rnd['proposal'].settings['exploitation'] == 1.0
+    assert rnd['proposal'].round == 2 and rnd['proposal'].guided and rnd['proposal'].settings['exploitation'] == 0.5
     simulated = tutorial.simulate(base.data[base.data[col.ROUND] == 1])
     assert simulated.tolist() == base.data.loc[base.data[col.ROUND] == 1, 'Yield'].tolist()
     ok(at.button(key='b_home_round').click().run())                      # home offers the way back to the round
@@ -360,7 +392,11 @@ def test_pipettable_volume_is_set_kept_and_used():
     assert [w.value for w in at.warning] == ['The pipettable volume (12 µL) cannot be more than the sample volume '
                                              '(10 µL).'] and at.button(key='b_generate').disabled
     ok(at.number_input(key='f_pipettable').set_value(8.25).run())
-    assert not at.warning and not at.button(key='b_generate').disabled
+    upload = 'Upload the concentrations in the 1.75 µL that the dispenser does not add (under Liquid handling).'
+    assert [w.value for w in at.warning][1:] == [upload] and at.button(key='b_generate').disabled
+    at.session_state['inbox_reserved'] = ('nothing.csv', b'Mg (mM),K (mM)\n0,0\n')     # none of the variables in it
+    ok(at.run())
+    assert len(at.warning) == 1 and not at.error and not at.button(key='b_generate').disabled
     ok(at.button(key='b_generate').click().run())
     rnd = at.session_state['round']
     liquid = rnd['campaign'].liquid
@@ -390,7 +426,8 @@ def pipettable_edit_script():
 
     campaign = Campaign([Continuous('a', 0, 60, unit='mM', stock=100), Continuous('b', 0, 60, unit='mM', stock=100)],
                         model=register_fast_model(),
-                        liquid_handling=LiquidHandling(sample_volume_ul=10, pipettable_volume_ul=8.25))
+                        liquid_handling=LiquidHandling(sample_volume_ul=10, pipettable_volume_ul=8.25,
+                                                       reserved_concentrations={'a': 0.0, 'b': 0.0}))
     proposal = campaign.propose(3)
     rnd = {'campaign': campaign, 'proposal': proposal, 'climbed': None, 'replicates': 1,
            'tables': {'plain': proposal.table}, 'edits': {'plain': 0, 'climbed': 0}, 'version': 0, 'staged': {}}
@@ -410,3 +447,108 @@ def test_an_edit_must_fit_the_pipettable_volume():
     assert undone == ('Data point 1 would need 9 µL, more than the 8.25 µL that can be pipetted into each 10 µL '
                       'sample: the change was undone.', first)
     assert kept == (None, [40.0, 40.0])
+
+
+def test_concentrations_in_the_part_not_pipetted_in_the_app():
+    at = new_campaign_with_three_variables(start())
+    ok(at.number_input(key='f_pipettable').set_value(8.25).run())
+    shown = ' '.join(w.value for w in at.warning)                        # the warning is there before any upload
+    for part in ('Enter the concentrations inside the 1.75 µL that the dispenser does not add',
+                 'not** the concentrations they reach in the finished 10 µL sample',
+                 'for example 20 mM in the 1.75 µL gives 3.5 mM in the 10 µL sample'):
+        assert part in shown
+    assert at.button(key='b_generate').disabled
+    at.session_state['inbox_reserved'] = ('broken.csv', b'Mg (mM)\n20\n')            # no column for K
+    ok(at.run())
+    assert any('The concentrations from "broken.csv" cannot be used: there is no column for K (mM).' in e.value
+               for e in at.error) and at.button(key='b_generate').disabled
+    at.session_state['inbox_reserved'] = ('solution.csv', b'Mg (mM),K (mM),Enzymes (U)\n20,64,5\n')
+    ok(at.run())
+    assert not at.error and not at.button(key='b_generate').disabled
+    table = next(d.value for d in at.dataframe if 'In the 1.75 µL (uploaded)' in d.value.columns)
+    assert table['Variable'].tolist() == ['Mg (mM)', 'K (mM)']
+    assert table['In the 1.75 µL (uploaded)'].tolist() == [20.0, 64.0]
+    assert table['In the 10 µL sample'].tolist() == pytest.approx([3.5, 11.2])     # 20 x 1.75 / 10, 64 x 1.75 / 10
+    assert any('Not variables, so not used: Enzymes (U).' in c.value for c in at.caption)
+    assert any('so its values start there instead of at the minimum (0 mM)' in w.value for w in at.warning)
+    ok(at.button(key='b_generate').click().run())
+    rnd = at.session_state['round']
+    staged = rnd['staged']['plain']
+    assert rnd['campaign'].liquid.reserved_concentrations == (('K', 64.0), ('Mg', 20.0))
+    assert (rnd['tables']['plain']['Mg'] >= 3.5).all()
+    assert any('That 1.75 µL already gives Mg 3.5 mM, K 11.2 mM in each sample; this table adds the rest.' in c.value
+               for c in at.caption)
+    rows, back = round_rows(staged['campaign']), back_calculated(staged['plan'], staged['campaign'])
+    assert np.allclose(back['Mg'], rows['Mg'], atol=1e-9) and np.allclose(back['K'], rows['K'], atol=1e-9)
+    ok(at.button(key='b_back').click().run())                            # back: the upload is kept
+    assert at.session_state['f_reserved_file']['name'] == '"solution.csv"' and not at.button(key='b_generate').disabled
+    ok(at.button(key='b_add').click().run())                             # a variable added later needs it too
+    fill_row(at, at.session_state['rows'][-1], 'Continuous', 'DTT', unit='mM', low=0.0, high=2.0, stock=100.0)
+    assert any('there is no column for DTT (mM)' in e.value for e in at.error) and at.button(key='b_generate').disabled
+    ok(at.button(key='b_remove{}'.format(at.session_state['rows'][-1])).click().run())
+    assert not at.error and not at.button(key='b_generate').disabled
+    ok(at.button(key='b_remove_reserved').click().run())                 # without the upload: blocked again
+    assert at.session_state['f_reserved_file'] is None and at.button(key='b_generate').disabled
+    filled = Campaign.from_workbook(staged['workbook'], require_results=False)
+    filled.data[filled.target] = lab(filled.data)
+    again = start()                                                      # continuing: they come back from the workbook
+    again.session_state['inbox_workbook'] = filled.to_workbook()
+    ok(again.run())
+    assert again.session_state['f_reserved_file']['name'] == 'the workbook'
+    assert not again.button(key='b_generate').disabled
+    table = next(d.value for d in again.dataframe if 'In the 1.75 µL (uploaded)' in d.value.columns)
+    assert table['In the 10 µL sample'].tolist() == pytest.approx([3.5, 11.2])
+
+
+def test_holding_variables_in_the_app():
+    at = start()
+    ok(at.button(key='b_new').click().run())
+    at.session_state['inbox_day0'] = ('before.csv', DAY0.encode())
+    ok(at.run())
+    rows = at.session_state['rows']                                      # Mg, K, Promoter from the day 0 columns
+    at.number_input(key='row{}_stock'.format(rows[0])).set_value(500.0)
+    at.number_input(key='row{}_stock'.format(rows[1])).set_value(4000.0)
+    ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
+    ok(at.toggle(key='row{}_hold'.format(rows[0])).set_value(True).run())          # hold Mg: it starts at the median
+    assert at.number_input(key='row{}_held'.format(rows[0])).value == 4.0           # of 1, 1, 2, 3, 5, 7, 8, 9
+    ok(at.toggle(key='row{}_hold'.format(rows[2])).set_value(True).run())          # hold Promoter
+    ok(at.selectbox(key='row{}_held'.format(rows[2])).set_value('T3').run())
+    assert not at.warning and not at.button(key='b_generate').disabled
+    ok(at.toggle(key='f_use_day0').set_value(True).run())                # round 1 chosen by the model
+    ok(at.button(key='b_generate').click().run())
+    rnd = at.session_state['round']
+    table, fitted = rnd['tables']['plain'], rnd['proposal'].fitted
+    assert rnd['proposal'].guided and (table['Mg'] == 4.0).all() and (table['Promoter'] == 'T3').all()
+    names = fitted.space.feature_names
+    assert sorted(set(fitted.X[:, names.index('Mg')])) == [1, 2, 3, 5, 7, 8, 9]    # the model sees day 0's values
+    assert set(fitted.X[:, names.index('Promoter = T7')]) == {0.0, 1.0}
+    assert any('Promoter is not pipetted: every well gets T3, set by hand.' in c.value for c in at.caption)
+    sheet = rnd['staged']['plain']['plan'].table(1).fillna(0)
+    assert np.allclose(sheet.loc['Mg (500 mM stock)'], 4.0 * 10 / 500)              # Mg has a stock: pipetted
+    filled = Campaign.from_workbook(rnd['staged']['plain']['workbook'], require_results=False)
+    assert (filled.pending['Mg'] == 4.0).all() and (filled.pending['Promoter'] == 'T3').all()     # filled in
+    filled.data['sfGFP'] = filled.data['sfGFP'].fillna(1.5)
+    again = start()                                                      # continuing: still held, at the latest value
+    again.session_state['inbox_workbook'] = filled.to_workbook()
+    ok(again.run())
+    rows = again.session_state['rows']
+    assert again.toggle(key='row{}_hold'.format(rows[0])).value is True
+    assert again.number_input(key='row{}_held'.format(rows[0])).value == 4.0
+    assert again.selectbox(key='row{}_held'.format(rows[2])).value == 'T3'
+    assert not again.button(key='b_generate').disabled
+
+
+def test_a_held_variable_needs_its_value_but_no_stock():
+    at = new_campaign_with_three_variables(start())
+    r = at.session_state['rows'][0]                                      # Mg
+    at.number_input(key='row{}_stock'.format(r)).set_value(None)
+    ok(at.toggle(key='row{}_hold'.format(r)).set_value(True).run())     # no data yet: nothing to start from
+    assert at.number_input(key='row{}_held'.format(r)).value is None
+    assert [w.value for w in at.warning] == ['Mg: enter the value it keeps in new recipes.']
+    assert at.button(key='b_generate').disabled
+    ok(at.number_input(key='row{}_held'.format(r)).set_value(6.0).run())
+    assert not at.warning and not at.button(key='b_generate').disabled  # held: no stock needed
+    ok(at.button(key='b_generate').click().run())
+    rnd = at.session_state['round']
+    assert (rnd['tables']['plain']['Mg'] == 6.0).all() and rnd['tables']['plain']['K'].nunique() > 1
+    assert any('Mg is not pipetted: every well gets 6 mM, set by hand.' in c.value for c in at.caption)

@@ -4,9 +4,11 @@ pipetting and the iDOT file, the analysis functions, day 0 data and the tutorial
 A fast stand-in model (tests/helpers.py) replaces TabPFN, except in the one test marked
 ``tabpfn``.
 """
+import dataclasses
 import io
 import math
 import re
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -17,8 +19,11 @@ from metis.campaign import (MODELS, Campaign, CampaignError, Categorical, Contin
                             RecipeSpace, VariableError, WorkbookError, analysis, day0, make_model, tutorial, workbook)
 from metis.campaign import columns as col
 from metis.campaign.batch import PenalizedFantasy, make_selector, penalty_radius, spacing
-from metis.campaign.pipetting import WELLS, assign_wells, idot_protocol
+from metis.campaign.liquid import is_pipetted
+from metis.campaign.pipetting import WELLS, assign_wells, idot_protocol, liquid_name
+from metis.campaign.space import min_distance, spacing_score
 from metis.campaign.variables import check_variables, from_dict
+from scipy.stats import qmc
 from metis.idot import IdotError, idot_builder
 from metis.surrogates import Prediction
 
@@ -136,9 +141,16 @@ def test_liquid_checks_compare_volumes_with_the_sample():
 
 
 # --------------------------------------------------------------------------- the pipettable volume
-def pipettable(volume=8.25):
-    """10 µL samples of which the dispenser fills ``volume`` µL (4 nL droplets)."""
-    return LiquidHandling(sample_volume_ul=10, droplet_nl=4, pipettable_volume_ul=volume)
+def pipettable(volume=8.25, inside=None):
+    """10 µL samples of which the dispenser fills ``volume`` µL (4 nL droplets); ``inside``: the
+    concentrations in the rest (None: not given)."""
+    return LiquidHandling(sample_volume_ul=10, droplet_nl=4, pipettable_volume_ul=volume,
+                          reserved_concentrations=inside)
+
+
+def nothing_in(variables):
+    """Concentration 0 of every numeric variable in the part of the sample that is not pipetted."""
+    return {v.name: 0.0 for v in variables if v.numeric}
 
 
 def test_pipettable_volume_limits_the_droplets_not_the_concentrations():
@@ -167,8 +179,8 @@ def test_pipettable_volume_limits_the_droplets_not_the_concentrations():
 
 
 def test_liquid_checks_compare_volumes_with_the_pipettable_volume():
-    whole, part = LiquidHandling(sample_volume_ul=10, droplet_nl=4), pipettable()
     roomy = [Continuous('a', 0, 50, unit='mM', stock=100), Continuous('b', 0, 40, unit='mM', stock=100)]  # 5 + 4 uL
+    whole, part = LiquidHandling(sample_volume_ul=10, droplet_nl=4), pipettable(inside=nothing_in(roomy))
     assert whole.check(roomy) == []
     warnings = _messages(part, roomy, 'warning')
     assert len(warnings) == 1 and not _messages(part, roomy, 'error')
@@ -185,7 +197,8 @@ def test_liquid_checks_compare_volumes_with_the_pipettable_volume():
     assert _messages(whole, too_much, 'error') == [
         'Even at their lowest values the components need 11 µL together, more than the 10 µL sample. Use more '
         'concentrated stocks or lower the minimums.']
-    assert part.summary(roomy).equals(whole.summary(roomy))           # volumes per variable do not change
+    summary = part.summary(roomy)                                      # volumes per variable do not change
+    assert summary.pop('Already in the sample').tolist() == [0.0, 0.0] and summary.equals(whole.summary(roomy))
 
 
 def test_recipes_fit_the_pipettable_volume():
@@ -205,7 +218,7 @@ def test_recipes_fit_the_pipettable_volume():
 
 def test_campaign_and_pipetting_with_a_pipettable_volume():
     campaign = Campaign(design() + [Categorical('Template', ['A', 'B'], volume_ul=0.5)], target='sfGFP', model=FAST,
-                        liquid_handling=pipettable())
+                        liquid_handling=pipettable(inside=nothing_in(design())))
     assert campaign.check() == []
     campaign.add_round(campaign.propose(6))
     assert (campaign.volume_ul(campaign.data[campaign.names]) <= 8.25).all()
@@ -219,7 +232,7 @@ def test_campaign_and_pipetting_with_a_pipettable_volume():
     assert 'Whole 4 nL droplets cannot make exactly 8.25 µL: each well gets 8.248 µL from this table.' in plan.notes
     idot = plan.idot('MoS', 'pipettable')
     assert idot.source['Dispensed (µL)'].sum() == pytest.approx(6 * 8.248) and not idot.warnings
-    exact = Campaign(design(), model=FAST, liquid_handling=pipettable(8.24))               # 2060 whole droplets
+    exact = Campaign(design(), model=FAST, liquid_handling=pipettable(8.24, nothing_in(design())))   # 2060 droplets
     exact.add_round(exact.propose(3))
     notes = exact.pipetting().notes
     assert np.allclose(exact.pipetting().table(1).fillna(0).sum(), 8.24)
@@ -238,8 +251,8 @@ def test_rounds_that_do_not_fit_the_pipettable_volume():
                                             'each 10 µL sample'):
         campaign.add_round(recipes)
     assert campaign.add_round(recipes.iloc[:1]) == 1
-    rare = Campaign([Continuous(name, 0, 100, stock=100) for name in 'abcdefgh'], model=FAST,
-                    liquid_handling=pipettable())
+    many = [Continuous(name, 0, 100, stock=100) for name in 'abcdefgh']
+    rare = Campaign(many, model=FAST, liquid_handling=pipettable(inside=nothing_in(many)))
     message = next(issue.message for issue in rare.check() if 'Fewer than 1 in 100' in issue.message)
     assert message == ('Fewer than 1 in 100 random recipes fit in the 8.25 µL that can be pipetted into each 10 µL '
                        'sample, so a round cannot be drawn. Lower the maximums, make more of each sample pipettable '
@@ -247,7 +260,8 @@ def test_rounds_that_do_not_fit_the_pipettable_volume():
 
 
 def test_workbook_keeps_the_pipettable_volume():
-    campaign = Campaign(design(), target='sfGFP', model=FAST, name='test', liquid_handling=pipettable())
+    campaign = Campaign(design(), target='sfGFP', model=FAST, name='test',
+                        liquid_handling=pipettable(inside=nothing_in(design())))
     campaign.add_round(campaign.propose(4))
     data = campaign.to_workbook()
     loaded = Campaign.from_workbook(data, require_results=False)
@@ -257,6 +271,437 @@ def test_workbook_keeps_the_pipettable_volume():
     assert (meta['Sample volume (µL)'], meta['Pipettable volume (µL)']) == (10, 8.25)
     old = Campaign.from_workbook(measured_campaign(4).to_workbook())             # no pipettable volume
     assert old.liquid.pipettable_volume_ul is None and old.liquid.budget == 2500
+
+
+# --------------------------------------------------------------------------- concentrations in the part not pipetted
+SOLUTION = {'Mg': 20.0, 'K': 64.0}      # inside the 1.75 uL: Mg 3.5 mM and K 11.2 mM in the 10 uL sample
+
+
+def with_solution(inside=None):
+    """10 µL samples, 8.25 µL pipettable, the other 1.75 µL holding ``inside`` (default ``SOLUTION``)."""
+    return pipettable(8.25, dict(SOLUTION if inside is None else inside))
+
+
+def round_rows(campaign, plate=1):
+    """The latest round's rows on ``plate``, indexed by well."""
+    data = campaign.data[campaign.data[col.ROUND] == campaign.rounds[-1]]
+    return data[data[col.PLATE] == plate].set_index(col.WELL)
+
+
+def back_calculated(plan, campaign, plate=1):
+    """Each well's concentration of every numeric variable worked out from the sheet alone:
+    (stock volume x stock + concentration inside the part not pipetted x that volume) / sample volume.
+    Uses no LiquidHandling method, only the sheet and the settings typed in."""
+    sheet, liquid = plan.table(plate).fillna(0), campaign.liquid
+    inside, rest = dict(liquid.reserved_concentrations or ()), liquid.sample_volume_ul - liquid.pipettable_ul
+    columns = {}
+    for v in campaign.variables:
+        if v.numeric and is_pipetted(v):
+            stock_ul = sheet.loc[liquid_name(v)] if liquid_name(v) in sheet.index else 0.0 * sheet.iloc[0]
+            columns[v.name] = (stock_ul * v.stock + inside.get(v.name, 0.0) * rest) / liquid.sample_volume_ul
+    return pd.DataFrame(columns)
+
+
+def test_concentrations_template_and_reader():
+    assert day0.concentrations_template(design()).splitlines() == ['Mg (mM),K (mM)', ',']    # no result, no category
+    assert day0.concentrations_template().splitlines()[0] == 'Mg-glutamate (mM)'
+
+    def read(text, name='c.csv'):
+        return day0.read_concentrations(day0.read_table(text.encode(), name), design())
+
+    assert read('Mg (mM),K (mM),Enzymes (U),Promoter\n20,64,5,T7\n') == ({'Mg': 20.0, 'K': 64.0},
+                                                                          ['Enzymes (U)', 'Promoter'])
+    assert read('K,Mg\n64,20\n') == ({'Mg': 20.0, 'K': 64.0}, [])               # any order, units optional
+    assert read('Mg (mM);K (mM)\n20,5;0\n') == ({'Mg': 20.5, 'K': 0.0}, [])    # semicolons, a decimal comma
+    excel = io.BytesIO()
+    pd.DataFrame({'Mg (mM)': [20], 'K (mM)': [64]}).to_excel(excel, index=False)
+    assert day0.read_concentrations(day0.read_table(excel.getvalue(), 'c.xlsx'), design())[0] == SOLUTION
+    for text, message in [(day0.concentrations_template(design()), 'exactly one row of concentrations below the '
+                                                                   'header, not 0'),
+                          ('Mg (mM),K (mM)\n20,64\n21,64\n', 'exactly one row .* not 2'),
+                          ('Mg (mM)\n20\n', r'no column for K \(mM\)'),
+                          ('Mg (mM),K (mM)\n20,\n', 'K has no value: enter 0'),
+                          ('Mg (mM),K (mM)\n-1,64\n', 'Mg: a concentration cannot be negative'),
+                          ('Mg (mM),K (mM)\nlots,64\n', 'Mg: "lots" is not a number'),
+                          ('Mg (uM),K (mM)\n20,64\n', 'Mg is in uM in the file but in mM in the variables'),
+                          ('Mg (mM),Mg,K (mM)\n1,2,3\n', 'two columns are called "Mg"')]:
+        with pytest.raises(VariableError, match=message):
+            read(text)
+
+
+def test_concentrations_inside_the_part_not_pipetted_set_the_starting_value():
+    liquid, mg = with_solution(), Continuous('Mg', 0, 10, unit='mM', stock=500)
+    k = Discrete('K', [40, 80, 120, 160], unit='mM', stock=4000)
+    assert liquid.initial(mg) == pytest.approx(3.5)                     # 20 mM x 1.75 uL / 10 uL
+    assert liquid.initial(k) == pytest.approx(11.2)                     # 64 mM x 1.75 uL / 10 uL
+    assert liquid.initial(Continuous('DTT', 0, 1, stock=100)) == 0.0    # not listed: none of it there
+    assert liquid.step(mg) == pytest.approx(0.2)                        # one droplet: 500 mM x 4 nL / 10 uL
+    assert liquid.droplet_range(mg) == (0, 32)                          # 3.5 + 32 x 0.2 = 9.9, the last below 10
+    assert liquid.concentration(mg, [0, 1, 32]).tolist() == [3.5, 3.7, 9.9]
+    assert liquid.snap(mg, [0.0, 3.62, 5.5, 9.95]).tolist() == [3.5, 3.7, 5.5, 9.9]   # never below 3.5
+    assert liquid.droplets(mg, [5.5]).tolist() == [10]                  # (5.5 - 3.5) / 0.2
+    assert float(liquid.volume_ul(10)) == pytest.approx((5.5 - 3.5) * 10 / 500)     # 0.04 uL
+    assert liquid.snap(k, k.levels).tolist() == [40, 80, 120, 160]
+    assert liquid.droplets(k, k.levels).tolist() == [18, 43, 68, 93]   # (40 - 11.2) / 1.6 = 18, ...
+    # The upload is the concentration inside the 1.75 uL: typing the in-sample values instead gives other volumes.
+    swapped = with_solution({'Mg': 3.5, 'K': 11.2})
+    assert swapped.initial(mg) == pytest.approx(0.6125) and swapped.droplets(mg, [5.5]).tolist() == [24]
+    assert with_solution() == pipettable(8.25, [('Mg', 20), ('K', 64)])         # a dict or (name, value) pairs
+    assert liquid.reserved_concentrations == (('K', 64.0), ('Mg', 20.0)) and hash(liquid) == hash(with_solution())
+    assert liquid.to_dict()['reserved_concentrations'] == {'K': 64.0, 'Mg': 20.0}
+    assert LiquidHandling.from_dict(liquid.to_dict()) == liquid
+    for inside, message in [({'Mg': -1}, 'must be a number of 0 or more'), ({'Mg': 'lots'}, 'number of 0 or more'),
+                            ({'Mg': float('nan')}, 'number of 0 or more'), ([('Mg', 1), ('Mg', 2)], 'listed twice')]:
+        with pytest.raises(VariableError, match=message):
+            pipettable(inside=inside)
+    with pytest.raises(VariableError, match='need a pipettable volume below the sample volume'):
+        LiquidHandling(sample_volume_ul=10, reserved_concentrations={'Mg': 20})
+
+
+def test_checks_with_concentrations_in_the_part_not_pipetted():
+    liquid = with_solution({'Mg': 20.0})
+    there = '3.5 mM is already in each sample (from the 1.75 µL the dispenser does not add)'
+    assert _messages(liquid, [Continuous('Mg', 0, 10, unit='mM', stock=500)], 'warning') == [
+        'Mg: {}, so its values start there instead of at the minimum (0 mM).'.format(there)]
+    assert liquid.check([Continuous('Mg', 4, 10, unit='mM', stock=500)]) == []           # starts above 3.5
+    assert _messages(liquid, [Continuous('Mg', 0, 3, unit='mM', stock=500)], 'error') == [
+        'Mg: {}, more than the maximum (3 mM). Raise the maximum.'.format(there)]
+    assert 'above the stock concentration plus what is already in each sample (503.5 mM)' in _messages(
+        liquid, [Continuous('Mg', 0, 510, unit='mM', stock=500)], 'error')[0]
+    assert not _messages(liquid, [Continuous('Mg', 0, 503, unit='mM', stock=500)], 'error')   # 503 <= 500 + 3.5
+    assert _messages(liquid, [Discrete('Mg', [2, 5.5], unit='mM', stock=500)], 'error') == [
+        'Mg: the step 2 mM cannot be made: {}. Raise or remove that step.'.format(there)]
+    assert liquid.check([Discrete('Mg', [3.5, 5.5], unit='mM', stock=500)]) == []         # 3.5 = no droplet
+    assert _messages(liquid, [Discrete('Mg', [3.55, 5.5], unit='mM', stock=500)], 'error') == [
+        'Mg: the step 3.55 mM is less than half a droplet above the 3.5 mM already in each sample (one droplet adds '
+        '0.2 mM), so it would become 3.5 mM. Use a more dilute stock.']
+    assert _messages(pipettable(), design(), 'error') == [
+        'Part of each sample (1.75 µL) is not added by the dispenser: give the concentration of every numeric '
+        'variable inside it (0 if it has none). Missing: Mg, K.']
+    assert _messages(pipettable(inside={'Mg': 1}), design(), 'error')[0].endswith('Missing: K.')
+    assert _messages(with_solution({'Mg': 0, 'K': 0, 'DTT': 5}), design(), 'warning') == [
+        'The 1.75 µL the dispenser does not add lists DTT, which is not a pipetted numeric variable: its '
+        'concentration is not used.']
+    summary = with_solution().summary(design())
+    assert summary['Already in the sample'].tolist() == pytest.approx([3.5, 11.2])
+    assert summary['Volume at maximum (µL)'].tolist() == pytest.approx([0.128, 0.372])   # 32 and 93 droplets
+    assert 'Already in the sample' not in LiquidHandling(sample_volume_ul=10).summary(design())
+
+
+def test_the_offset_grid_against_brute_force():
+    variables = [Continuous('Mg', 0, 10, unit='mM', stock=500), Continuous('x', 0, 5, stock=100)]
+    space = RecipeSpace(variables, with_solution({'Mg': 20.0, 'x': 0.0}))
+    grid = [round(3.5 + 0.2 * k, 9) for k in range(33)]                 # 3.5, 3.7, ..., 9.9, written out
+    rng = np.random.default_rng(0)
+    drawn = space.decode(space.sample(2000, rng))['Mg'].round(9)
+    assert set(drawn) <= set(grid) and drawn.min() == 3.5 and drawn.max() == 9.9
+    assert sorted(space.decode(space.lhs(33, rng))['Mg'].round(9)) == grid      # a hypercube uses each value once
+    targets = rng.uniform(-5, 15, size=500)
+    snapped = space.decode(space.snap(np.column_stack([targets, np.zeros(500)])))['Mg'].round(9)
+    assert snapped.tolist() == [min(grid, key=lambda g: abs(g - t)) for t in targets]   # nearest, by brute force
+    start = space.encode(pd.DataFrame({'Mg': [3.5], 'x': [0.0]}))[0]
+    moves = space.decode(space.neighbors(start))['Mg'].round(9)
+    assert set(moves) <= set(grid) and moves.min() == 3.5
+
+
+def test_pipetting_with_concentrations_in_the_part_not_pipetted_balances():
+    campaign = Campaign(design() + [Categorical('Template', ['A', 'B'], volume_ul=0.5)], target='sfGFP', model=FAST,
+                        liquid_handling=with_solution())
+    assert [issue.message for issue in campaign.check()] == [
+        'Mg: 3.5 mM is already in each sample (from the 1.75 µL the dispenser does not add), so its values start '
+        'there instead of at the minimum (0 mM).']
+    campaign.add_round(campaign.propose(12))
+    rows, plan = round_rows(campaign), campaign.pipetting()
+    assert (rows['Mg'] >= 3.5).all() and set(rows['K']) <= {40, 80, 120, 160}
+    sheet = plan.table(1).fillna(0)
+    # 1. forwards: each stock volume is (final - already there) x 10 uL / stock
+    assert np.allclose(sheet.loc['Mg (500 mM stock)'], (rows['Mg'] - 3.5) * 10 / 500, rtol=0, atol=1e-12)
+    assert np.allclose(sheet.loc['K (4000 mM stock)'], (rows['K'] - 11.2) * 10 / 4000, rtol=0, atol=1e-12)
+    # 2. backwards: the sheet and the uploaded concentrations give back every recipe value
+    back = back_calculated(plan, campaign)
+    for name in ('Mg', 'K'):
+        assert np.allclose(back[name], rows[name], rtol=0, atol=1e-9)
+    # 3. volumes: 8.248 uL from the sheet (2062 droplets) + the 1.75 uL already there = 10 uL within a droplet
+    assert np.allclose(sheet.sum(), 8.248) and (abs(sheet.sum() + 1.75 - 10) <= 0.004).all()
+    droplet = Decimal('0.004')
+    for well in plan.plates[0].columns:
+        cells = plan.plates[0][well]
+        assert all(value % droplet == 0 for value in cells) and sum(cells) == 2062 * droplet
+    assert 'That 1.75 µL already gives Mg 3.5 mM, K 11.2 mM in each sample; this table adds the rest.' in plan.notes
+    # 4. the iDOT protocol dispenses exactly the sheet, and its source plate holds the sheet's totals
+    idot = plan.idot('MoS', 'background')
+    project = idot_builder.read_project(idot.data)
+    names = dict(zip(idot.liquids['Liquid in the sheet'], idot.liquids['Name in the iDOT software']))
+    for well in sheet.columns:
+        steps = project.wells[idot_builder.parse_well(well)]
+        assert {step['SourceLiquid']: float(step['Volume']) * 1e6 for step in steps} == pytest.approx(
+            {names[liquid]: volume for liquid, volume in plan.table(1)[well].dropna().items()})
+    loaded = idot.source.groupby('Liquid')['Dispensed (µL)'].sum().to_dict()
+    assert loaded == pytest.approx({names[liquid]: total for liquid, total in sheet.sum(axis=1).items() if total})
+    # 5. the workbook keeps everything: the same sheet after a round trip
+    again = Campaign.from_workbook(campaign.to_workbook(), require_results=False)
+    assert again.liquid == campaign.liquid and again.pipetting().csv(1) == plan.csv(1)
+
+
+def _random_background_design(rng):
+    """A random design with a random part not pipetted that already holds some of the variables."""
+    sample = float(rng.choice([5, 10, 20]))
+    pipettable_ul = round(sample * float(rng.uniform(0.6, 0.95)), 2)
+    variables, inside = [Categorical('c', ['x', 'y'])], {}
+    for i in range(int(rng.integers(1, 5))):
+        name, start = 'v{}'.format(i), 0.0 if rng.random() < 0.3 else float(rng.uniform(0.5, 5))
+        if rng.random() < 0.5:
+            low = float(rng.uniform(0, 5))
+            variables.append(Continuous(name, low, max(low, start) + float(rng.uniform(5, 50)), stock=1000.0))
+        else:
+            variables.append(Discrete(name, np.unique(np.round(start + rng.uniform(2, 60, int(rng.integers(1, 6))), 1)),
+                                      stock=1000.0))
+        inside[name] = start * sample / (sample - pipettable_ul)            # gives ``start`` in the sample
+    return variables, LiquidHandling(sample, float(rng.choice([2.5, 4, 8])), 'Water', pipettable_ul, inside)
+
+
+@pytest.mark.parametrize('seed', range(40))
+def test_random_designs_balance_with_the_part_not_pipetted(seed):
+    """Whatever the design: the sheet gives back every recipe, only whole droplets, every well topped up to the
+    pipettable volume, no value below what is already there, and the same sheet after a workbook round trip."""
+    rng = np.random.default_rng(1000 + seed)
+    variables, liquid = _random_background_design(rng)
+    campaign = Campaign(variables, model=FAST, liquid_handling=liquid)
+    if any(issue.blocking for issue in campaign.check()):
+        pytest.skip('this random design cannot be pipetted')
+    campaign.add_round(campaign.propose(int(rng.integers(3, 13))))
+    rows, plan = round_rows(campaign), campaign.pipetting()
+    back, inside = back_calculated(plan, campaign), dict(liquid.reserved_concentrations)
+    rest = liquid.sample_volume_ul - liquid.pipettable_ul
+    for v in variables[1:]:
+        start = inside[v.name] * rest / liquid.sample_volume_ul
+        assert np.allclose(back[v.name], rows[v.name], rtol=1e-12, atol=1e-9)
+        assert (rows[v.name] >= start - 1e-9).all()
+        if v.kind == 'continuous':
+            assert (rows[v.name] <= v.high + 1e-9).all()
+        else:
+            assert set(rows[v.name].round(9)) <= set(np.round(liquid.snap(v, v.levels), 9))
+    droplet = Decimal(repr(liquid.droplet_nl)) / 1000
+    for well in plan.plates[0].columns:
+        cells = plan.plates[0][well]
+        assert all(value % droplet == 0 for value in cells) and sum(cells) == liquid.budget * droplet
+    assert float(liquid.budget * droplet) <= liquid.pipettable_ul + 1e-9 < float((liquid.budget + 1) * droplet)
+    assert Campaign.from_workbook(campaign.to_workbook(), require_results=False).pipetting().csv(1) == plan.csv(1)
+
+
+def test_zero_concentrations_change_nothing():
+    zero, none, (mg, k, _) = pipettable(inside=nothing_in(design())), pipettable(), design()
+    assert zero.droplets(mg, [0, 0.29, 3.33, 10]).tolist() == none.droplets(mg, [0, 0.29, 3.33, 10]).tolist() == \
+        [0, 1, 17, 50]
+    assert zero.snap(k, k.levels).tolist() == none.snap(k, k.levels).tolist()
+    assert zero.droplet_range(mg) == none.droplet_range(mg) == (0, 50)
+    first = Campaign(design(), model=FAST, liquid_handling=zero)
+    first.add_round(first.propose(8))
+    second = Campaign(design(), model=FAST, liquid_handling=none)            # the same recipes, nothing given
+    second.add_round(first.data[first.names])
+    assert first.pipetting().csv(1) == second.pipetting().csv(1)
+    assert not any('already gives' in note for note in first.pipetting().notes)
+
+
+def test_values_below_what_is_already_there_are_refused():
+    campaign = Campaign(design(), model=FAST, liquid_handling=with_solution())
+    recipes = pd.DataFrame({'Mg': [5.5, 1.0], 'K': [40, 80], 'Promoter': ['T7', 'T3']})
+    with pytest.raises(CampaignError, match=r'Data point 2: Mg is 1, below the 3\.5 already in each sample from '
+                                            r'the 1\.75 µL the dispenser does not add'):
+        campaign.add_round(recipes)
+    assert campaign.snap(recipes)['Mg'].tolist() == [5.5, 3.5]                  # snapping lifts it to 3.5
+    campaign.add_round(campaign.snap(recipes))
+    campaign.data.loc[1, 'Mg'] = 2.0                                              # edited below 3.5 afterwards
+    with pytest.raises(VariableError, match=r'Sample 2: Mg is 2, below the 3\.5 already in each sample'):
+        campaign.pipetting()
+
+
+def test_workbook_and_redesign_with_concentrations_in_the_part_not_pipetted():
+    campaign = Campaign(design(), target='sfGFP', model=FAST, name='test', liquid_handling=with_solution())
+    campaign.add_round(campaign.propose(4))
+    data = campaign.to_workbook()
+    loaded = Campaign.from_workbook(data, require_results=False)
+    assert loaded.liquid == campaign.liquid
+    assert loaded.history[-1]['liquid_handling']['reserved_concentrations'] == {'K': 64.0, 'Mg': 20.0}
+    meta = {row[0]: row[1] for row in load_workbook(io.BytesIO(data))['Metadata'].iter_rows(values_only=True)}
+    assert meta['In the 1.75 µL not pipetted'] == ('K: 64 mM there, 11.2 mM in the sample; Mg: 20 mM there, 3.5 mM '
+                                                   'in the sample')
+    campaign.data[campaign.target] = lab(campaign.data)
+    later = campaign.redesign(design(), LiquidHandling(sample_volume_ul=10))     # the liquid is dropped later
+    assert later.data['Mg'].tolist() == campaign.data['Mg'].tolist()             # measured values keep their meaning
+    assert later.liquid.droplet_range(design()[0]) == (0, 50) and later.check() == []
+    assert later.add_round(later.propose(4, guided=False)) == 2
+
+
+# --------------------------------------------------------------------------- held variables
+def held_day0(n=24, seed=0):
+    """Day 0 data in which Batch and Temp vary, as if they could not be controlled."""
+    rng = np.random.default_rng(seed)
+    frame = pd.DataFrame({'Mg': rng.uniform(0, 10, n).round(1), 'K': rng.choice([40, 80, 120, 160], n),
+                          'Batch': rng.choice(['A', 'B'], n), 'Temp': rng.uniform(30, 37, n).round(1)})
+    frame['sfGFP'] = frame['Mg'] * 0.1 + (frame['Batch'] == 'B') + 0.05 * frame['Temp']
+    return frame
+
+
+def held_design(liquid=False):
+    """Mg and K vary; Batch is held at C and Temp at 36 (set by hand: no stock)."""
+    return [Continuous('Mg', 0, 10, unit='mM', stock=500 if liquid else None),
+            Discrete('K', [40, 80, 120, 160], unit='mM', stock=4000 if liquid else None),
+            Categorical('Batch', ['A', 'B', 'C'], held_at='C'), Continuous('Temp', 30, 37, unit='C', held_at=36)]
+
+
+def test_held_variables_validate_and_round_trip():
+    temp, k = Continuous('Temp', 30, 37, unit='C', held_at='36'), Discrete('K', [40, 80], held_at=60)
+    batch = Categorical('Batch', ['A', 'B'], held_at=' B ')
+    assert (temp.held_at, k.held_at, batch.held_at) == (36.0, 60.0, 'B')        # a held step need not be listed
+    assert temp.held and not (temp.varies or k.varies or batch.varies)
+    assert Continuous('Temp', 30, 37).varies and 'held_at' not in Continuous('Temp', 30, 37).to_dict()
+    for variable in (temp, k, batch):
+        assert from_dict(variable.to_dict()) == variable and variable.to_dict()['held_at'] == variable.held_at
+    with pytest.raises(VariableError, match='held at "C", which is not one of its categories'):
+        Categorical('Batch', ['A', 'B'], held_at='C')
+    with pytest.raises(VariableError, match='The value of Temp in new recipes must be a number'):
+        Continuous('Temp', 30, 37, held_at='warm')
+    with pytest.raises(VariableError, match='needs more than one possible value in new recipes'):
+        check_variables([temp, batch], 'y')
+    assert len(check_variables([temp, Continuous('Mg', 0, 1)], 'y')) == 2
+    assert not is_pipetted(temp) and is_pipetted(Continuous('Temp', 30, 37, stock=100, held_at=36))
+    assert is_pipetted(Continuous('Mg', 0, 1)) and not is_pipetted(batch)
+    assert is_pipetted(Categorical('Template', ['a', 'b'], volume_ul=0.5, held_at='a'))
+
+
+def test_held_variables_stay_put_in_new_recipes_but_train_the_model():
+    campaign = Campaign(held_design(), target='sfGFP', model=FAST)
+    campaign.add_data(held_day0())
+    space = campaign.space()
+    first, guided = campaign.propose(8, guided=False), campaign.propose(8)      # a Latin hypercube; the pool
+    for proposal in (first, guided, guided.climb()):
+        assert (proposal.recipes['Batch'] == 'C').all() and (proposal.recipes['Temp'] == 36).all()
+    assert first.recipes['Mg'].nunique() == 8 and guided.settings['candidates_scored'] > 8
+    # the hypercube's slices and spacing come from the variables that vary; the held columns add nothing
+    R = space.lhs(10, np.random.default_rng(0))
+    assert sorted(np.minimum(np.floor(space.axes[0].unit(R[:, 0]) * 10), 9)) == list(range(10))
+    groups, E = dict(space.feature_groups), space.embedding(R)
+    assert (np.ptp(E[:, groups['Batch'] + groups['Temp']], axis=0) == 0).all()
+    assert min_distance(E) == pytest.approx(min_distance(E[:, groups['Mg'] + groups['K']]))
+    row = space.encode(guided.recipes.iloc[:1])[0]
+    held = [space.names.index('Batch'), space.names.index('Temp')]
+    assert len(space.neighbors(row)) and all((n[held] == row[held]).all() for n in space.neighbors(row))
+    # the model still sees every value they had in the data, and uses them
+    fitted = guided.fitted
+    names = fitted.space.feature_names
+    assert names == ['Mg', 'K', 'Batch = A', 'Batch = B', 'Batch = C', 'Temp']
+    assert sorted(fitted.X[:, names.index('Temp')]) == sorted(held_day0()['Temp'])
+    assert set(fitted.X[:, names.index('Batch = B')]) == {0.0, 1.0}
+    as_b = campaign.predict(guided.recipes.assign(Batch='B'), fitted)['mean']
+    assert not np.allclose(as_b, campaign.predict(guided.recipes, fitted)['mean'])
+    assert {'Batch', 'Temp'} <= set(campaign.importance(fitted).index)
+
+
+def test_held_variables_with_liquid_handling():
+    variables = held_design(liquid=True) + [Continuous('Glu', 0, 20, unit='mM', stock=100, held_at=5)]
+    campaign = Campaign(variables, target='sfGFP', model=FAST, liquid_handling=LiquidHandling(sample_volume_ul=10))
+    assert campaign.check() == []                                         # Temp needs no stock: set by hand
+    campaign.add_round(campaign.propose(6))
+    rows, plan = round_rows(campaign), campaign.pipetting()
+    sheet = plan.table(1).fillna(0)
+    assert (rows['Glu'] == 5).all() and np.allclose(sheet.loc['Glu (100 mM stock)'], 5 * 10 / 100)  # 0.5 uL each
+    assert 'Temp is not pipetted: every well gets 36 C, set by hand.' in plan.notes
+    assert 'Batch is not pipetted: every well gets C, set by hand.' in plan.notes
+    assert not any(name.startswith(('Temp', 'Batch')) for name in sheet.index)
+    back = back_calculated(plan, campaign)
+    for name in ('Mg', 'K', 'Glu'):
+        assert np.allclose(back[name], rows[name], atol=1e-9)
+    summary = campaign.liquid.summary(variables).set_index('Variable')
+    assert 'Temp (C)' not in summary.index and summary.loc['Glu (mM)', 'Pipettable values'] == 1
+    assert summary.loc['Glu (mM)', 'Volume at maximum (µL)'] == pytest.approx(0.5)
+    liquid = campaign.liquid
+
+    def glu(value):
+        return [Continuous('Glu', 0, 20, unit='mM', stock=100, held_at=value)]
+
+    assert _messages(liquid, glu(5.01), 'warning') == [
+        'Glu: the value it is held at is rounded to whole droplets (5.01 -> 5 mM).']
+    assert 'above what the stock (100 mM) can reach' in _messages(liquid, glu(150), 'error')[0]
+    assert 'less than half a droplet' in _messages(liquid, glu(0.01), 'error')[0]
+    assert 'negative' in _messages(liquid, glu(-1), 'error')[0]
+    assert RecipeSpace(glu(5.01), liquid).choices() == {'Glu': [5.0]}          # pipetted: whole droplets
+    # the part not pipetted: a held variable set by hand needs no concentration there
+    assert day0.concentrations_template(variables).splitlines()[0] == 'Mg (mM),K (mM),Glu (mM)'
+    part = pipettable(inside={'Mg': 0, 'K': 0, 'Glu': 0, 'Temp': 5})
+    assert _messages(part, variables, 'warning') == [
+        'The 1.75 µL the dispenser does not add lists Temp, which is not a pipetted numeric variable: its '
+        'concentration is not used.'] and not _messages(part, variables, 'error')
+    assert part.initial(variables[3]) == 0.0
+
+
+def test_held_variables_in_the_workbook():
+    campaign = Campaign(held_design(), target='sfGFP', model=FAST, name='held')
+    campaign.add_data(held_day0())
+    campaign.add_round(campaign.propose(4))
+    data = campaign.to_workbook()
+    book = load_workbook(io.BytesIO(data))
+    header = [cell.value for cell in book['Experiments'][1]]
+    rows = list(book['Experiments'].iter_rows(min_row=2, values_only=True))
+    assert [row[header.index('Temp (C)')] for row in rows[-4:]] == [36] * 4            # filled in
+    assert [row[header.index('Batch')] for row in rows[-4:]] == ['C'] * 4
+    lines = [row[0] for row in book['Instructions'].iter_rows(values_only=True) if row[0]]
+    assert 'Held at one value in new recipes: Batch, Temp. Their cells are filled in with that value; overwrite a ' \
+           'cell where the real value differed.' in lines
+    meta = {row[0]: row[1] for row in book['Metadata'].iter_rows(values_only=True)}
+    assert meta['Temp'] == 'continuous, 30 to 37 C; held at 36 in new recipes'
+    assert meta['Batch'] == 'categorical: A, B, C; held at C in new recipes'
+    loaded = Campaign.from_workbook(data, require_results=False)
+    assert loaded.variables == campaign.variables and loaded.history[-1]['variables'][3]['held_at'] == 36.0
+    loaded.data.loc[loaded.data.index[-1], 'Temp'] = 35.2                        # the real value differed
+    loaded.data[loaded.target] = loaded.data[loaded.target].fillna(1.0)
+    again = Campaign.from_workbook(loaded.to_workbook())
+    assert 35.2 in again.fit().X[:, again.space().feature_names.index('Temp')]   # the model learns the real value
+    free = again.redesign([again.variables[0], again.variables[1], Categorical('Batch', ['A', 'B', 'C']),
+                           Continuous('Temp', 30, 37, unit='C')])                 # held no more
+    recipes = free.propose(6, guided=False).recipes
+    assert recipes['Temp'].nunique() > 1 and recipes['Batch'].nunique() > 1
+
+
+def test_typical_value():
+    assert day0.typical_value([1, 2, 10], True) == 2.0 and day0.typical_value(['1,5', 2.5], True) == 2.0
+    assert day0.typical_value(['A', 'B', ' B ', None], False) == 'B'
+    assert day0.typical_value([], True) is None and day0.typical_value([None, ''], False) is None
+
+
+@pytest.mark.parametrize('seed', range(20))
+def test_random_designs_with_held_variables(seed):
+    """Whatever the design: held variables keep their value in every draw and every move, everything else
+    keeps its promises, and measured values off the held value still encode and reach the model."""
+    rng = np.random.default_rng(500 + seed)
+    variables, liquid = _random_design(rng)
+    for i, v in enumerate(variables):
+        if rng.random() < 0.4:
+            value = v.categories[-1] if v.kind == 'categorical' else float(np.round(rng.uniform(v.low, v.high), 1))
+            variables[i] = dataclasses.replace(v, held_at=value)
+    if liquid is not None and any(issue.blocking for issue in liquid.check(variables)):
+        pytest.skip('this random design cannot be pipetted')
+    space = RecipeSpace(variables, liquid)
+    expected = {}
+    for j, v in enumerate(variables):
+        if v.held:
+            pipetted = liquid is not None and v.numeric and v.stock is not None
+            expected[j] = (v.categories.index(v.held_at) if v.kind == 'categorical' else
+                           float(liquid.snap(v, [v.held_at])[0]) if pipetted else v.held_at)
+    for R in (space.sample(60, rng), space.lhs(12, rng), space.lhs(12, rng, existing=space.sample(10, rng))):
+        assert len(R) and space.feasible(R).all() and np.array_equal(space.snap(R), R)
+        assert np.array_equal(space.encode(space.decode(R)), R)
+        for j, value in expected.items():
+            assert (R[:, j] == value).all()
+        for row in R[:3]:
+            assert all(all(n[j] == value for j, value in expected.items()) for n in space.neighbors(row))
+    if expected:
+        j = next(iter(expected))
+        v = variables[j]
+        other = v.categories[0] if v.kind == 'categorical' else v.low       # a value the data may have had
+        frame = space.decode(R[:1]).assign(**{v.name: [other]})
+        assert space.decode(space.encode(frame))[v.name].tolist() == [other]  # measured values keep theirs
+        assert np.isfinite(space.features(space.encode(frame))).all()
 
 
 # --------------------------------------------------------------------------- the recipe space
@@ -300,10 +745,79 @@ def test_latin_hypercube_uses_every_slice_once():
     assert sorted(np.floor(frame['a'] * n).astype(int)) == list(range(n))
     assert sorted(np.floor((frame['b'] - 10) / 10 * n).astype(int)) == list(range(n))
     assert frame['c'].value_counts().tolist() == [10, 10] and frame['d'].value_counts().tolist() == [4] * 5
-    one_design = space.embedding(space.lhs(n, np.random.default_rng(3), n_designs=1))
-    best_of_20 = space.embedding(space.lhs(n, np.random.default_rng(3)))
-    from metis.campaign.space import min_distance
-    assert min_distance(best_of_20) >= min_distance(one_design)
+    assert space.lhs(n, np.random.default_rng(3)).tolist() == space.lhs(n, np.random.default_rng(3)).tolist()
+
+
+def _raw_hypercube(space, n, seed):
+    """An exact Latin hypercube that has not been spread out (no selection, no swaps)."""
+    U = qmc.LatinHypercube(d=space.n_vars, seed=seed).random(n)
+    return np.column_stack([axis.from_unit(U[:, j]) for j, axis in enumerate(space.axes)])
+
+
+def _nearest_existing(space, R, existing):
+    """Mean distance from each recipe of R to its nearest existing recipe (embedding units)."""
+    from scipy.spatial.distance import cdist
+    return float(cdist(space.embedding(R), space.embedding(existing)).min(axis=1).mean())
+
+
+def mixed_space():
+    return RecipeSpace([Continuous('a', 0, 1), Continuous('b', 10, 20), Continuous('c', 0, 5),
+                        Discrete('d', [1, 2, 3, 4]), Categorical('e', ['x', 'y', 'z'])])
+
+
+def test_spreading_out_keeps_every_value_and_never_crowds_more():
+    space = mixed_space()
+    rng = np.random.default_rng(0)
+    existing = space.sample(60, rng)
+    R0 = _raw_hypercube(space, 12, seed=1)
+    R1 = space.spread_out(R0, np.random.default_rng(2), existing, exclude=space.keys(existing))
+    for j in range(space.n_vars):                                         # the same values per variable:
+        assert sorted(R1[:, j]) == sorted(R0[:, j])                       # still a Latin hypercube
+    F = space.embedding(existing)
+    assert spacing_score(space.embedding(R1), F) < spacing_score(space.embedding(R0), F)
+    assert len(set(space.keys(R1))) == 12 and not set(space.keys(R1)) & set(space.keys(existing))
+    R2 = space.spread_out(R1, np.random.default_rng(9), existing, exclude=space.keys(existing))
+    assert spacing_score(space.embedding(R2), F) <= spacing_score(space.embedding(R1), F)   # swaps only ever help
+    held = RecipeSpace([Continuous('a', 0, 1), dataclasses.replace(Discrete('d', [1, 2, 3]), held_at=2)])
+    R = held.spread_out(_raw_hypercube(held, 6, seed=3), np.random.default_rng(0))
+    assert (held.decode(R)['d'] == 2).all()                              # a held variable is left alone
+
+
+def test_latin_hypercube_is_placed_around_existing_recipes():
+    space = mixed_space()
+    n, better, placed_total, plain_total = 12, 0, 0.0, 0.0
+    for seed in range(10):
+        existing = space.sample(80, np.random.default_rng(100 + seed))
+        plain = space.lhs(n, np.random.default_rng(seed))
+        placed = space.lhs(n, np.random.default_rng(seed), exclude=space.keys(existing), existing=existing)
+        frame = space.decode(placed)
+        assert sorted(np.floor(frame['a'] * n).astype(int)) == list(range(n))         # every slice once:
+        assert sorted(np.floor((frame['b'] - 10) / 10 * n).astype(int)) == list(range(n))  # no drift to the edges
+        assert not set(space.keys(placed)) & set(space.keys(existing))
+        gap_placed, gap_plain = _nearest_existing(space, placed, existing), _nearest_existing(space, plain, existing)
+        better += gap_placed > gap_plain
+        placed_total, plain_total = placed_total + gap_placed, plain_total + gap_plain
+    assert better >= 8 and placed_total > 1.1 * plain_total
+
+
+def test_a_campaign_spaces_round_one_around_its_day0_data():
+    campaign = Campaign(design(), target='sfGFP', model=FAST, liquid_handling=LiquidHandling(sample_volume_ul=10))
+    space = campaign.space()
+    day0_recipes = space.decode(space.sample(30, np.random.default_rng(5)))
+    campaign.add_data(day0_recipes.assign(sfGFP=lab(day0_recipes)))
+    proposal = campaign.propose(10, guided=False)
+    assert not proposal.guided and proposal.settings['spaced_around_recipes'] == 30
+    new = space.encode(proposal.recipes)
+    old = space.encode(campaign.data[campaign.names])
+    assert not set(space.keys(new)) & set(space.keys(old)) and space.feasible(new).all()
+    plain = Campaign(design(), target='sfGFP', model=FAST, liquid_handling=LiquidHandling(sample_volume_ul=10))
+    assert _nearest_existing(space, new, old) > _nearest_existing(space, space.encode(plain.propose(10).recipes), old)
+    assert campaign.propose(10, guided=False).recipes.equals(proposal.recipes)          # reproducible
+    tight = RecipeSpace([Continuous(name, 0, 60, stock=100) for name in 'abc'], LiquidHandling(sample_volume_ul=10))
+    old = tight.sample(20, np.random.default_rng(1))                                    # volume overflow branch
+    R = tight.lhs(15, np.random.default_rng(0), exclude=tight.keys(old), existing=old)
+    assert len(R) == 15 and tight.feasible(R).all() and len(set(tight.keys(R))) == 15
+    assert not set(tight.keys(R)) & set(tight.keys(old))
 
 
 def test_latin_hypercube_respects_the_volume_and_small_spaces():
@@ -378,7 +892,10 @@ def test_random_designs_keep_their_promises(seed):
     if liquid is not None and any(issue.blocking for issue in liquid.check(variables)):
         pytest.skip('this random design cannot be pipetted')
     space = RecipeSpace(variables, liquid)
-    for R in (space.sample(60, rng), space.lhs(12, rng)):
+    old = space.sample(15, rng)                                          # recipes already measured
+    placed = space.lhs(12, rng, exclude=space.keys(old), existing=old)
+    assert not set(space.keys(placed)) & set(space.keys(old))
+    for R in (space.sample(60, rng), space.lhs(12, rng), placed):
         assert len(set(space.keys(R))) == len(R) and space.feasible(R).all()
         assert np.array_equal(space.snap(R), R)
         assert np.array_equal(space.encode(space.decode(R)), R)

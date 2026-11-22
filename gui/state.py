@@ -5,9 +5,11 @@ not drawn on the round screen. ``init`` therefore re-assigns every form key (pre
 ``f_`` and ``row``) on each run, which keeps them. Functions that change form keys run in
 button callbacks, before the next run draws the widgets.
 """
+import pandas as pd
 import streamlit as st
 
 from metis.campaign import DEFAULT_MODEL, MODELS, VariableError, day0, default_pool_size, tutorial
+from metis.campaign import columns as col
 
 KINDS = {'Continuous': 'continuous', 'Discrete': 'discrete', 'Categorical': 'categorical'}
 KIND_LABELS = {kind: label for label, kind in KINDS.items()}
@@ -19,7 +21,7 @@ def form_defaults():
     """Default value of every ``f_`` form field."""
     return {'f_model': MODELS[DEFAULT_MODEL].label, 'f_name': 'My campaign', 'f_target': 'Result',
             'f_samples': 10, 'f_replicates': 1, 'f_lh': True, 'f_droplet': 4.0, 'f_volume': 10.0,
-            'f_pipettable': None, 'f_diluent': 'Water', 'f_use_day0': True, 'f_exploit': 0.5,
+            'f_pipettable': None, 'f_reserved_file': None, 'f_diluent': 'Water', 'f_use_day0': False, 'f_exploit': 0.5,
             'f_penalty_on': False, 'f_penalty': 0.0, 'f_fantasy': False, 'f_estimators': 8, 'f_seed': 0,
             'f_climb_moves': 20, 'f_initials': ''}
 
@@ -33,7 +35,7 @@ def init():
     ss = st.session_state
     for key, value in {'page': 'home', 'mode': None, 'rows': [], 'next_row': 1, 'base': None, 'day0': None,
                        'round': None, 'analysis': {}, 'notice': None, 'upload_error': None,
-                       'day0_error': None, 'uploads': 0, 'scroll_top': False}.items():
+                       'day0_error': None, 'reserved_error': None, 'uploads': 0, 'scroll_top': False}.items():
         ss.setdefault(key, value)
     for key, value in form_defaults().items():
         ss.setdefault(key, value)
@@ -101,7 +103,32 @@ def add_row(variable=None):
         ss['row{}_volume'.format(r)] = float(variable.volume_ul)
         for k, category in enumerate(variable.categories):
             ss['row{}_c{}'.format(r, k)] = category
+    ss['row{}_hold'.format(r)], ss['row{}_held'.format(r)] = variable.held, variable.held_at
     return r
+
+
+def recent_value(name, numeric):
+    """The value variable ``name`` had in the most recent data (its median, or its most common
+    entry): in the latest round of a running campaign, else in the day 0 data. None without it."""
+    ss = st.session_state
+    if ss.base is not None and name in ss.base.data.columns and len(ss.base.data):
+        data = ss.base.data
+        return day0.typical_value(data.loc[data[col.ROUND] == data[col.ROUND].max(), name], numeric)
+    if ss.day0 is not None and name in ss.day0['frame'].columns:
+        return day0.typical_value(ss.day0['frame'][name], numeric)
+    return None
+
+
+def prefill_held(r):
+    """Switch callback: a variable that is now held starts at the value it had in the most recent data."""
+    ss = st.session_state
+    key = 'row{}_held'.format(r)
+    if not ss.get('row{}_hold'.format(r)) or ss.get(key) not in (None, ''):
+        return
+    numeric = KINDS[ss.get('row{}_kind'.format(r), 'Continuous')] != 'categorical'
+    value = recent_value((ss.get('row{}_name'.format(r)) or '').strip(), numeric)
+    if value is not None:
+        ss[key] = value
 
 
 def remove_row(r):
@@ -126,7 +153,8 @@ def rows_are_blank():
     for r in ss.rows:
         prefix = 'row{}_'.format(r)
         for key in ss.keys():
-            if key.startswith(prefix) and key[len(prefix):] not in ('kind', 'n', 'volume') and ss[key] not in (None, ''):
+            if key.startswith(prefix) and key[len(prefix):] not in ('kind', 'n', 'volume', 'hold') and \
+                    ss[key] not in (None, ''):
                 return False
     return True
 
@@ -183,11 +211,20 @@ def open_campaign(campaign, mode='continue'):
     if campaign.liquid is not None:
         ss.f_droplet, ss.f_volume = campaign.liquid.droplet_nl, campaign.liquid.sample_volume_ul
         ss.f_pipettable, ss.f_diluent = campaign.liquid.pipettable_volume_ul, campaign.liquid.diluent
+        if campaign.liquid.reserved_concentrations is not None:
+            known = dict(campaign.liquid.reserved_concentrations)
+            numeric = [v for v in campaign.variables if v.numeric and v.name in known]
+            ss.f_reserved_file = {'name': 'the workbook', 'frame': pd.DataFrame(
+                [[known[v.name] for v in numeric]], columns=[v.label for v in numeric])}
     if campaign.history:
         ss.f_samples = int(campaign.history[-1].get('n_samples') or 10)
         ss.f_replicates = int(campaign.history[-1].get('replicates') or 1)
     ss.f_exploit = campaign.default_exploitation()
     set_rows(campaign.variables)
+    for r, v in zip(ss.rows, campaign.variables):       # a held value starts as the one in the latest round
+        value = recent_value(v.name, v.numeric) if v.held else None
+        if value is not None and (v.numeric or value in v.categories):
+            ss['row{}_held'.format(r)] = value
     go('setup')
 
 
@@ -232,3 +269,24 @@ def remove_day0():
     ss = st.session_state
     ss.day0, ss.day0_error = None, None
     ss.uploads += 1             # a new key empties the file uploader
+
+
+# --------------------------------------------------------------------------- the part not pipetted
+def load_reserved(name, data):
+    """Read an uploaded table of the concentrations inside the part of each sample the dispenser does
+    not add. ``form.read`` checks it against the variables on every run."""
+    ss = st.session_state
+    ss.reserved_error = None
+    try:
+        frame = day0.read_table(data, name)
+    except Exception as error:      # anything a broken upload can raise is shown to the user, not thrown
+        ss.reserved_error = 'Could not read "{}": {}'.format(name, error)
+        return
+    ss.f_reserved_file = {'name': '"{}"'.format(name), 'frame': frame}
+
+
+def remove_reserved():
+    """Button callback: forget the uploaded concentrations (a new uploader key clears the file widget)."""
+    ss = st.session_state
+    ss.f_reserved_file, ss.reserved_error = None, None
+    ss.uploads += 1

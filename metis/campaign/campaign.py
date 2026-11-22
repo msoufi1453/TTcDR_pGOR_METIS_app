@@ -34,7 +34,7 @@ from ..surrogates import Prediction
 from . import analysis, workbook
 from . import columns as col
 from .batch import make_selector, penalty_radius, spacing
-from .liquid import Issue, LiquidHandling
+from .liquid import Issue, LiquidHandling, is_pipetted
 from .models import DEFAULT_MODEL, MODELS, default_pool_size, make_model, model_spec
 from .pipetting import assign_wells, pipetting_plan
 from .space import RecipeSpace, clean_category
@@ -455,6 +455,16 @@ class Campaign:
             raise CampaignError('A round needs at least one recipe and one replicate.')
         where = ['Data point {}'.format(i + 1) for i in range(n)]
         recipes = self._clean(recipes.reset_index(drop=True), where)
+        for v in self.variables if self.liquid is not None else []:
+            start = self.liquid.initial(v) if v.numeric else 0.0
+            if start <= 0:
+                continue
+            values = recipes[v.name].to_numpy(dtype=float)
+            below = np.flatnonzero(values < start - 1e-9 * max(1.0, start))
+            if len(below):
+                raise CampaignError('{}: {} is {:g}, below the {:g} already in each sample from the {:g} µL the '
+                                    'dispenser does not add.'.format(where[int(below[0])], v.name, values[below[0]],
+                                                                     start, self.liquid.reserved_ul))
         space = self.space()
         over = np.flatnonzero(~space.feasible(space.encode(recipes)))
         if len(over):
@@ -604,7 +614,8 @@ class Campaign:
         """Recipes for the next round.
 
         Without measurements (or with ``guided=False``) the round is a Latin hypercube:
-        ``n_samples`` recipes spread over the whole design. With measurements the model is
+        ``n_samples`` recipes spread evenly over the whole design and placed away from the
+        recipes already in the data (day 0 data included). With measurements the model is
         fitted, ``pool_size`` random candidate recipes are scored with
         ``exploitation * prediction + (1 - exploitation) * uncertainty`` and the batch is
         the best of them. Optional modules: ``penalty`` (0 = low to 1 = high; None = off)
@@ -625,14 +636,17 @@ class Campaign:
         entropy = [self.seed, round_number] if seed is None else int(seed)
         rng = np.random.default_rng(entropy)
         space = fitted.space if fitted is not None else self.space()
-        exclude = set(space.keys(space.encode(self.data[self.names]))) if len(self.data) else set()
+        known = np.unique(space.encode(self.data[self.names]), axis=0) if len(self.data) else \
+            np.empty((0, space.n_vars))
+        exclude = set(space.keys(known))
         can_guide = len(self.measured) >= 2
         guided = can_guide if guided is None else bool(guided)
         settings = {'round': round_number, 'n_samples': n_samples, 'seed': entropy}
         warnings = []
         if not guided:
-            recipes = space.decode(space.lhs(n_samples, rng, exclude))
+            recipes = space.decode(space.lhs(n_samples, rng, exclude, existing=known))
             settings['method'] = 'latin hypercube'
+            settings['spaced_around_recipes'] = int(len(known))
             proposal = Proposal(self, round_number, False, recipes, None, settings, warnings)
         else:
             if not can_guide:
@@ -747,7 +761,10 @@ class Campaign:
             'Concentrations are in the units given in the column headers. Wells are named column then row: 1A is '
             'column 1, row A.',
             'The "{}" sheet lists the settings of every round. Keep the "{}" sheet as it is: the app reads the '
-            'campaign from it.'.format(workbook.METADATA, workbook.STATE)]
+            'campaign from it.'.format(workbook.METADATA, workbook.STATE)] + (
+            ['Held at one value in new recipes: {}. Their cells are filled in with that value; overwrite a cell '
+             'where the real value differed.'.format(', '.join(v.name for v in self.variables if v.held))]
+            if any(v.held for v in self.variables) else [])
 
     def _metadata(self):
         rows = [('Campaign', None), ('Name', self.name), ('Result to maximise', self.target),
@@ -767,6 +784,9 @@ class Campaign:
             if v.numeric:
                 text += ' {}'.format(v.unit) if v.unit else ''
                 text += '; stock {:g}{}'.format(v.stock, ' ' + v.unit if v.unit else '') if v.stock else ''
+            if v.held:
+                text += '; held at {} in new recipes'.format('{:g}'.format(v.held_at) if v.numeric else v.held_at)
+                text += ', set by hand' if self.liquid is not None and not is_pipetted(v) else ''
             rows.append((v.name, text))
         rows.append(('Liquid handling', None))
         if self.liquid is None:
@@ -775,6 +795,13 @@ class Campaign:
             rows += [('Sample volume (µL)', self.liquid.sample_volume_ul),
                      ('Pipettable volume (µL)', self.liquid.pipettable_ul),
                      ('Droplet size (nL)', self.liquid.droplet_nl), ('Diluent', self.liquid.diluent)]
+            if self.liquid.reserved_concentrations:
+                units = {v.name: ' ' + v.unit if v.unit else '' for v in self.variables if v.numeric}
+                share = self.liquid.reserved_ul / self.liquid.sample_volume_ul
+                rows.append(('In the {:g} µL not pipetted'.format(self.liquid.reserved_ul), '; '.join(
+                    '{}: {:g}{} there, {:g}{} in the sample'.format(name, value, units.get(name, ''), value * share,
+                                                                     units.get(name, ''))
+                    for name, value in self.liquid.reserved_concentrations)))
         for record in self.history:
             rows.append(('Round {}'.format(record['round']), None))
             rows += [('Generated', record['created']), ('Recipes', record['n_samples']),

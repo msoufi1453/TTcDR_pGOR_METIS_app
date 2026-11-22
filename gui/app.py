@@ -10,6 +10,7 @@ the app (docs/REPLAY.md). docs/APP.md describes the screens.
 """
 import pathlib
 import sys
+import time
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -21,7 +22,8 @@ if 'page' not in st.session_state:          # the first run: the imports below t
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from gui import home, round_page, setup_page, state  # noqa: E402
+import metis  # noqa: E402
+from gui import home, round_page, setup_page, state, texts  # noqa: E402
 from metis.campaign import Campaign, CampaignError, VariableError, WorkbookError  # noqa: E402
 
 
@@ -30,6 +32,15 @@ const main = window.parent.document.querySelector('[data-testid="stMain"]')
     || window.parent.document.querySelector('section.main');
 if (main) { main.scrollTo(0, 0); }
 </script>"""
+
+
+def library_updated():
+    """True when a file of the ``metis`` package changed after this app process loaded it. Streamlit
+    reloads only this folder after a change, so the old library stays in use, mixed with new app
+    code, until the app is restarted. The load time is kept on the ``metis`` module itself, which
+    lives exactly as long as the loaded library."""
+    loaded = metis.__dict__.setdefault('_app_loaded_at', time.time())
+    return any(path.stat().st_mtime > loaded for path in pathlib.Path(metis.__file__).parent.rglob('*.py'))
 
 
 def take_uploads():
@@ -47,6 +58,9 @@ def take_uploads():
     table = ss.pop('inbox_day0', None)
     if table is not None:
         state.load_day0(*table)
+    reserved = ss.pop('inbox_reserved', None)
+    if reserved is not None:
+        state.load_reserved(*reserved)
 
 
 def show_screen():
@@ -77,6 +91,8 @@ def show_screen():
 def main():
     """One Streamlit run: initialise the state, take pending uploads, draw the screen, scroll to the top if asked."""
     _loading.empty()
+    if library_updated():                       # in the fixed slot at the top, so nothing below shifts
+        _loading.warning(texts.RESTART)
     state.init()
     take_uploads()
     show_screen()

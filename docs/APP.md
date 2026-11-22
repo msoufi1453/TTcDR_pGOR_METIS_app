@@ -43,7 +43,7 @@ The same form serves a new campaign and every later round.
 | Model | TabPFN-3.5 (the only one for now; see [Adding a model](#adding-a-model)) |
 | Day 0 data (optional) | Results you already have: a CSV or Excel table with one column per variable and one for the measured value. Every measurement is a row; replicates of a recipe are rows with the same recipe. *Download a template* gives the right header for the variables in the form. Uploading fills in the variable rows from the columns, for you to adjust |
 | Size of the round | Recipes per round (default 10) and replicates of each (default 1) |
-| Liquid handling | On by default: the smallest droplet (4 nL), the sample volume, the pipettable volume (empty: the whole sample) and the diluent. Each numeric variable then needs its stock concentration |
+| Liquid handling | On by default: the smallest droplet (4 nL), the sample volume, the pipettable volume (empty: the whole sample) and the diluent. Each numeric variable then needs its stock concentration. With a pipettable volume below the sample volume, also a file of the concentrations inside the part that is not pipetted |
 | Variables | One row each: **continuous** (minimum, maximum), **discrete** (a number of steps, then that many values; at most 100) or **categorical** (a number of categories, then their names). A unit per numeric variable; units may differ between variables. Up to 6,000 variables with TabPFN |
 | Exploration and exploitation | The ratio in the score `ratio x prediction + (1 - ratio) x uncertainty`, and the two batch modules |
 | Advanced settings | Candidates to score, TabPFN estimators, the random seed, the cap on hill-climbing moves |
@@ -53,16 +53,25 @@ nothing blocks the round; the form says what is missing.
 
 ### What the app decides for you
 
-* **The first round is a Latin hypercube** when there is no data: each variable's range is
-  cut into as many slices as there are recipes and every slice is used once. Of 20 random
-  hypercubes the one whose two closest recipes are farthest apart is kept. With liquid
-  handling, recipes that do not fit the sample are replaced by drawing a larger hypercube
-  and keeping the fitting recipes that spread best.
-* **With day 0 data the model can choose round 1** (a switch, on by default). Day 0 data
-  is round 0 in every table and plot.
+* **The first round is a Latin hypercube**: each variable's range is cut into as many
+  slices as there are recipes and every slice is used once (steps and categories about
+  equally often), so the round samples the whole design evenly. Of 20 random hypercubes the
+  least crowded one is kept, scored with the Morris-Mitchell criterion (the sum of
+  `distance^-15` over pairs of recipes, a smooth version of "the two closest recipes are as
+  far apart as possible" in which every close pair counts). It is then improved by swapping
+  one variable's values between two recipes while that makes it less crowded; the values
+  per variable do not change, so it stays a Latin hypercube and cannot drift to the edges.
+* **With day 0 data, round 1 is still a Latin hypercube, placed around the day 0
+  recipes**: the crowding score also counts every pair of a new recipe and a day 0 recipe,
+  so the round covers what the day 0 data did not, and no day 0 recipe is proposed again.
+  A switch under the day 0 data lets TabPFN choose round 1 instead (off by default). Day 0
+  data is round 0 in every table and plot, and the model learns from it from round 2.
+* **With liquid handling**, when some hypercube recipes do not fit the sample, a larger
+  hypercube is drawn and the fitting recipes are picked one by one, each the one that
+  crowds the others (and the day 0 recipes) least; that round is then only approximately a
+  Latin hypercube.
 * **The ratio defaults to the tuned schedule** (docs/REPLAY.md, amendment 4): 0.5 in the
-  first model-guided round, 1.0 afterwards. In a new campaign the slider runs from 0 to 1;
-  when continuing, from 0.5 to 1.
+  first model-guided round, 1.0 afterwards. The slider runs from 0 to 1.
 * **Replicates are separate measurements for the model**: it sees every row, so it also
   sees how much replicates scatter. Plots and "best so far" use the mean per recipe.
 
@@ -80,6 +89,18 @@ a sample of `V` µL, one droplet adds `S x d / (1000 x V)` to the sample.
   pipetting table fills 8.25 µL per well (in whole droplets: 8.248 µL with 4 nL droplets,
   which the table notes). A fixed component that the dispenser does add is a discrete
   variable with one step instead.
+* **Concentrations in the part not pipetted** (required whenever the pipettable volume is
+  below the sample volume): upload a CSV or Excel file in the format of the day 0 template
+  without the result column (*Download a template* under Liquid handling): one column per
+  numeric variable, one row, 0 for a variable that liquid does not contain. Enter the
+  concentrations **inside that liquid itself** (the 1.75 µL's own recipe), **not** what they
+  reach in the sample. The app dilutes them (20 mM in the 1.75 µL of a 10 µL sample gives
+  3.5 mM) and shows both columns so you can check. Ranges, recipes, the workbook and the
+  model use the final concentrations: a variable cannot go below what is already there (with
+  a 500 mM stock, Mg can be 3.5, 3.7, ... mM), and the pipetting table dispenses only the
+  rest. If that liquid also holds things that are not variables and you change or drop it
+  later, add a categorical variable (pipetted volume 0) that records which liquid each round
+  used, so the model can tell those rounds apart.
 * Discrete steps are rounded to whole droplets; the form lists steps that move by more
   than 0.1%.
 * **The form checks the stocks**: a maximum above the stock concentration, a range in which
@@ -93,6 +114,25 @@ a sample of `V` µL, one droplet adds `S x d / (1000 x V)` to the sample.
   with one step.
 * A categorical variable can have a pipetted volume: each category is then its own liquid
   (for example a DNA template). With volume 0 it is set by hand.
+
+### Variables you cannot change: hold them
+
+Some variables differ in the data (an extract batch, a temperature, a day) but cannot be set
+reliably in new experiments. Switch on **Hold at one value in new recipes** in the variable's
+row and enter that value; it starts as the value in the most recent data (the median for a
+number, the most common entry otherwise), so check it each round.
+
+* The model still learns from the variable: it sees every value it had in the data.
+* New recipes all keep the held value: the candidate recipes, the Latin hypercube (and its
+  spacing) and hill-climbing leave the variable alone. Its column in the proposed table is
+  read-only.
+* In the round's workbook its cells are filled in with the held value; overwrite a cell
+  where the real value differed, as for a recipe pipetted differently.
+* With liquid handling, a held numeric variable needs a stock only if the dispenser adds it;
+  without a stock it is set by hand, and the pipetting table says so. A categorical one is
+  pipetted when it has a volume, as before.
+* At least one variable must still vary. Switch the hold off again in a later round to let
+  METIS vary the variable.
 
 ## The round screen
 

@@ -6,6 +6,12 @@
 
 Numeric variables carry a ``unit`` (free text; it only has to stay the same from round to
 round) and, for liquid handling, the ``stock`` concentration in that unit.
+
+Any variable can be held at one value (``held_at``): for one that cannot be changed
+reliably, such as an extract batch or a temperature. New recipes all keep that value, so
+the candidate recipes, the Latin hypercube and hill-climbing leave it alone, while the
+model still learns from the values it had in the data. A held numeric variable needs a
+stock only if the dispenser adds it.
 """
 import math
 from dataclasses import dataclass
@@ -51,14 +57,28 @@ def _set(obj, **values):
         object.__setattr__(obj, key, value)
 
 
+def _held_number(value, name):
+    """``held_at`` of a numeric variable: None, or a finite number."""
+    return None if value is None else _number(value, 'The value of {} in new recipes'.format(name))
+
+
+def _with_held(data, held_at):
+    """``to_dict`` output, with ``held_at`` only when it is set (older versions can still read it)."""
+    if held_at is not None:
+        data['held_at'] = held_at
+    return data
+
+
 @dataclass(frozen=True)
 class Continuous:
-    """Any value between ``low`` and ``high`` (whole droplets only, when pipetted)."""
+    """Any value between ``low`` and ``high`` (whole droplets only, when pipetted); with
+    ``held_at``, every new recipe keeps that value."""
     name: str
     low: float
     high: float
     unit: str = ''
     stock: float = None
+    held_at: float = None
     kind: ClassVar[str] = 'continuous'
     numeric: ClassVar[bool] = True
 
@@ -68,7 +88,8 @@ class Continuous:
         high = _number(self.high, 'The maximum of {}'.format(name))
         if not low < high:
             raise VariableError('The minimum of {} must be below its maximum.'.format(name))
-        _set(self, name=name, low=low, high=high, unit=str(self.unit or '').strip(), stock=_stock(self.stock, name))
+        _set(self, name=name, low=low, high=high, unit=str(self.unit or '').strip(), stock=_stock(self.stock, name),
+             held_at=_held_number(self.held_at, name))
 
     @property
     def label(self):
@@ -76,23 +97,30 @@ class Continuous:
         return '{} ({})'.format(self.name, self.unit) if self.unit else self.name
 
     @property
+    def held(self):
+        """True when new recipes keep one value (``held_at``)."""
+        return self.held_at is not None
+
+    @property
     def varies(self):
-        """Always True."""
-        return True
+        """True unless the variable is held at one value."""
+        return not self.held
 
     def to_dict(self):
         """JSON-ready description (``from_dict`` reverses it)."""
-        return {'type': self.kind, 'name': self.name, 'low': self.low, 'high': self.high, 'unit': self.unit,
-                'stock': self.stock}
+        return _with_held({'type': self.kind, 'name': self.name, 'low': self.low, 'high': self.high,
+                           'unit': self.unit, 'stock': self.stock}, self.held_at)
 
 
 @dataclass(frozen=True)
 class Discrete:
-    """One of 1 to 100 numeric ``levels`` (sorted on construction). One level: a fixed component."""
+    """One of 1 to 100 numeric ``levels`` (sorted on construction). One level: a fixed component.
+    With ``held_at``, every new recipe keeps that value (it need not be one of the levels)."""
     name: str
     levels: tuple
     unit: str = ''
     stock: float = None
+    held_at: float = None
     kind: ClassVar[str] = 'discrete'
     numeric: ClassVar[bool] = True
 
@@ -108,7 +136,7 @@ class Discrete:
         if len(set(levels)) != len(levels):
             raise VariableError('{} lists the same step twice.'.format(name))
         _set(self, name=name, levels=tuple(sorted(levels)), unit=str(self.unit or '').strip(),
-             stock=_stock(self.stock, name))
+             stock=_stock(self.stock, name), held_at=_held_number(self.held_at, name))
 
     @property
     def label(self):
@@ -126,23 +154,30 @@ class Discrete:
         return self.levels[-1]
 
     @property
+    def held(self):
+        """True when new recipes keep one value (``held_at``)."""
+        return self.held_at is not None
+
+    @property
     def varies(self):
-        """True when there is more than one step."""
-        return len(self.levels) > 1
+        """True when there is more than one step and the variable is not held."""
+        return len(self.levels) > 1 and not self.held
 
     def to_dict(self):
         """JSON-ready description."""
-        return {'type': self.kind, 'name': self.name, 'levels': list(self.levels), 'unit': self.unit,
-                'stock': self.stock}
+        return _with_held({'type': self.kind, 'name': self.name, 'levels': list(self.levels), 'unit': self.unit,
+                           'stock': self.stock}, self.held_at)
 
 
 @dataclass(frozen=True)
 class Categorical:
     """``volume_ul``: with liquid handling, the volume dispensed per sample of the chosen
-    category's own liquid. 0 means the category is not pipetted (set by hand)."""
+    category's own liquid. 0 means the category is not pipetted (set by hand). With
+    ``held_at`` (one of the categories), every new recipe keeps that category."""
     name: str
     categories: tuple
     volume_ul: float = 0.0
+    held_at: str = None
     kind: ClassVar[str] = 'categorical'
     numeric: ClassVar[bool] = False
 
@@ -164,7 +199,11 @@ class Categorical:
         volume = _number(0.0 if self.volume_ul is None else self.volume_ul, 'The volume of {}'.format(name))
         if volume < 0:
             raise VariableError('The volume of {} cannot be negative.'.format(name))
-        _set(self, name=name, categories=tuple(categories), volume_ul=volume)
+        held = None if self.held_at is None else ' '.join(str(self.held_at).split())
+        if held is not None and held not in categories:
+            raise VariableError('{} is held at "{}", which is not one of its categories: add it to them.'.format(
+                name, held))
+        _set(self, name=name, categories=tuple(categories), volume_ul=volume, held_at=held)
 
     unit = ''
     stock = None
@@ -175,14 +214,19 @@ class Categorical:
         return self.name
 
     @property
+    def held(self):
+        """True when new recipes keep one category (``held_at``)."""
+        return self.held_at is not None
+
+    @property
     def varies(self):
-        """True when there is more than one category."""
-        return len(self.categories) > 1
+        """True when there is more than one category and the variable is not held."""
+        return len(self.categories) > 1 and not self.held
 
     def to_dict(self):
         """JSON-ready description."""
-        return {'type': self.kind, 'name': self.name, 'categories': list(self.categories),
-                'volume_ul': self.volume_ul}
+        return _with_held({'type': self.kind, 'name': self.name, 'categories': list(self.categories),
+                           'volume_ul': self.volume_ul}, self.held_at)
 
 
 KINDS = {cls.kind: cls for cls in (Continuous, Discrete, Categorical)}
@@ -221,5 +265,6 @@ def check_variables(variables, target, max_variables=None):
         taken[key] = variable
         labels[variable.label.lower()] = variable
     if not any(v.varies for v in variables):
-        raise VariableError('At least one variable needs more than one possible value.')
+        raise VariableError('At least one variable needs more than one possible value in new recipes (a held '
+                            'variable keeps one).')
     return variables
