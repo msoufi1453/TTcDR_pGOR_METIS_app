@@ -3,7 +3,7 @@
 ID = 'Sample ID'            # one number per recipe; replicates share it
 ROUND = 'Round'             # 0 = data that existed before the campaign (day 0), 1, 2, ... = generated rounds
 POINT = 'Data point'        # position of the recipe within its round, from 1
-REPLICATE = 'Replicate'     # from 1; every replicate has its own row
+REPLICATE = 'Replicate'     # from 1: the row's place among the rows of its Sample ID
 PLATE = 'Plate'             # liquid handling only
 WELL = 'Well'               # liquid handling only, e.g. 1A = column 1, row A
 BOOKKEEPING = (ID, ROUND, POINT, REPLICATE, PLATE, WELL)
@@ -11,6 +11,10 @@ BOOKKEEPING = (ID, ROUND, POINT, REPLICATE, PLATE, WELL)
 LOW = '80% interval low'
 HIGH = '80% interval high'
 INTERVAL = 0.8
+
+SD = 'Standard deviation'           # of the replicates a row's result is the mean of (metis.campaign.replicates)
+N = 'Number of replicates'          # how many measurements a row's result is the mean of; empty = one
+RESULT_DETAILS = (SD, N)            # after the result column
 
 
 def predicted(target):
@@ -25,4 +29,4 @@ def prediction_columns(target):
 
 def reserved(target):
     """Names a variable may not use (compared without regard to case)."""
-    return {name.lower() for name in BOOKKEEPING + (LOW, HIGH, predicted(target), target)}
+    return {name.lower() for name in BOOKKEEPING + RESULT_DETAILS + (LOW, HIGH, predicted(target), target)}

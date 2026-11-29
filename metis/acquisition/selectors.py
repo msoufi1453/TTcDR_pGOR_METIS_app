@@ -18,6 +18,7 @@ import pandas as pd
 from scipy.stats import norm
 from sklearn.neighbors import NearestNeighbors
 
+from .. import progress
 from ..surrogates.base import Prediction
 
 
@@ -131,23 +132,24 @@ class SequentialFantasy(BatchSelector):
         """Pick, pretend the pick measured its predicted mean, refit a clone, re-score; ``k`` times.
 
                 Refits use ``surrogate.refit`` (hyperparameters kept), so each pick costs one refit
-                and one prediction over the pool.
+                and one prediction over the pool. Each of them is one part of ``metis.progress``.
         """
         prediction, chosen, fantasies, scores_at_pick = ctx.prediction, [], [], []
         X_obs = np.asarray(ctx.X_obs, dtype=float)
         y_obs = np.asarray(ctx.y_obs, dtype=float).reshape(-1)
         for j in range(k):
             if j:
-                model = ctx.surrogate.clone()
-                X_f = np.vstack([X_obs, ctx.candidates[chosen]])
-                y_f = np.concatenate([y_obs, fantasies])
-                noise = None
-                if ctx.noise_var is not None:
-                    # A fantasy carries the typical measurement noise of the real data.
-                    fill = np.full(len(chosen), float(np.median(ctx.noise_var)))
-                    noise = np.concatenate([np.asarray(ctx.noise_var, float).reshape(-1), fill])
-                model.refit(X_f, y_f, noise_var=noise if model.accepts_noise else None)
-                prediction = model.predict(ctx.candidates)
+                with progress.part((j - 1) / (k - 1), j / (k - 1), 'recipe {} of {}'.format(j + 1, k)):
+                    model = ctx.surrogate.clone()
+                    X_f = np.vstack([X_obs, ctx.candidates[chosen]])
+                    y_f = np.concatenate([y_obs, fantasies])
+                    noise = None
+                    if ctx.noise_var is not None:
+                        # A fantasy carries the typical measurement noise of the real data.
+                        fill = np.full(len(chosen), float(np.median(ctx.noise_var)))
+                        noise = np.concatenate([np.asarray(ctx.noise_var, float).reshape(-1), fill])
+                    model.refit(X_f, y_f, noise_var=noise if model.accepts_noise else None)
+                    prediction = model.predict(ctx.candidates)
             scores = np.asarray(ctx.acquisition(prediction, best_y=ctx.best_y))
             i = _best_available(scores, ctx, set(chosen))
             if i is None:

@@ -16,6 +16,7 @@ import pandas as pd
 from scipy.spatial.distance import cdist
 from scipy.stats import qmc
 
+from .. import progress
 from ..space import Factor, _auto_log
 from .variables import VariableError
 
@@ -24,6 +25,7 @@ PHI_P = 15                # Morris-Mitchell exponent: acts like the smallest dis
 DISTANCE_FLOOR = 1e-6     # keeps d^-p finite (at most 1e90) for recipes that nearly coincide
 SWAPS_PER_ENTRY = 30      # swaps tried per recipe and variable when a hypercube is spread out
 MAX_SWAPS = 20000
+DRAWING_SHARE = 0.3       # of a hypercube's progress bar: drawing the designs; the rest is spreading them out
 
 
 class _Axis:
@@ -564,7 +566,7 @@ class RecipeSpace:
             return np.empty((0, self.n_vars))
         m = n if rate >= 1.0 else int(math.ceil(2.0 * n / rate))
         best, best_score = None, math.inf
-        for _ in range(n_designs):
+        for d in range(n_designs):
             U = qmc.LatinHypercube(d=self.n_vars, seed=int(rng.integers(2 ** 31 - 1))).random(m)
             R = np.column_stack([axis.from_unit(U[:, j]) for j, axis in enumerate(self.axes)])
             seen = set(exclude)
@@ -577,7 +579,9 @@ class RecipeSpace:
             score = spacing_score(self.embedding(R), E_fixed)
             if best is None or len(R) > len(best) or (len(R) == len(best) and score < best_score):
                 best, best_score = R, score
-        return self.spread_out(best, rng, existing, exclude)
+            progress.update(DRAWING_SHARE * (d + 1) / n_designs, 'hypercube {} of {}'.format(d + 1, n_designs))
+        with progress.part(DRAWING_SHARE, 1.0, 'spreading the recipes out'):
+            return self.spread_out(best, rng, existing, exclude)
 
     def spread_out(self, R, rng, existing=None, exclude=()):
         """Recipes ``R`` made less crowded, among themselves and against ``existing``, by swapping
@@ -609,7 +613,9 @@ class RecipeSpace:
         U = _repulsion(E, F)
         columns = [j for j in range(self.n_vars) if len(np.unique(R[:, j])) > 1]
         tries = min(MAX_SWAPS, SWAPS_PER_ENTRY * n * len(columns))
-        for _ in range(tries):
+        for t in range(tries):
+            if t % 256 == 0:
+                progress.update(t / tries)
             j = columns[int(rng.integers(len(columns)))]
             a, b = (int(i) for i in rng.choice(n, size=2, replace=False))
             if R[a, j] == R[b, j]:

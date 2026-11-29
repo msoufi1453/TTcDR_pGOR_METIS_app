@@ -5,5 +5,11 @@
 # network open it, and with it the campaign's data. Remove this line to share the app.
 address = "localhost"
 
+[runner]
+# A click while the model is computing (a progress bar is showing) is applied when the
+# computation is done, so the round it computed is shown. Streamlit's default starts a new run
+# at once instead, and the computed round only appears after the next click.
+fastReruns = false
+
 [browser]
 gatherUsageStats = false

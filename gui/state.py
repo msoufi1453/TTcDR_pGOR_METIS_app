@@ -249,17 +249,46 @@ def load_day0(name, data):
         ss.day0_error = 'Could not read "{}": {}'.format(name, error)
         return
     ss.day0 = {'name': name, 'frame': frame, 'raw': raw}
-    ss.f_day0_target = ss.f_target if ss.f_target in numeric else numeric[-1]
+    details = day0.detail_columns(frame, ss.f_target)
+    results = [c for c in numeric if c not in details] or numeric
+    ss.f_day0_target = ss.f_target if ss.f_target in results else results[-1]
+    ss.f_day0_sd, ss.f_day0_n = day0.detail_columns(frame, ss.f_day0_target)
     if rows_are_blank():
         rows_from_day0()
 
 
+def day0_detail_options():
+    """The choices for the day 0 standard deviation and number of replicates: none or a numeric
+    column other than the measured value. A choice that is no longer offered becomes none."""
+    ss = st.session_state
+    frame = ss.day0['frame']
+    options = [None] + [c for c in day0.numeric_columns(frame) if c != ss.get('f_day0_target')]
+    for key in ('f_day0_sd', 'f_day0_n'):
+        if ss.get(key) not in options:
+            ss[key] = None
+    return options
+
+
+def day0_details():
+    """``(sd, replicates)``: the day 0 columns chosen for the standard deviation and the number of
+    replicates (None for none, or without day 0 data)."""
+    ss = st.session_state
+    if ss.day0 is None:
+        return None, None
+    columns, target = set(ss.day0['frame'].columns), ss.get('f_day0_target')
+    return tuple(ss.get(key) if ss.get(key) in columns and ss.get(key) != target else None
+                 for key in ('f_day0_sd', 'f_day0_n'))
+
+
 def rows_from_day0():
-    """Replace the variable rows by a first guess from the day 0 columns."""
+    """Replace the variable rows by a first guess from the day 0 columns (without the measured value
+    and the columns chosen for its standard deviation and number of replicates)."""
     ss = st.session_state
     raw, frame = ss.day0['raw'], ss.day0['frame']
-    target = raw.columns[list(frame.columns).index(ss.f_day0_target)]
-    variables, skipped = day0.infer_variables(raw, target)
+    names = list(frame.columns)
+    target = raw.columns[names.index(ss.f_day0_target)]
+    ignore = [raw.columns[names.index(c)] for c in day0_details() if c is not None]
+    variables, skipped = day0.infer_variables(raw, target, ignore=ignore)
     set_rows(variables)
     ss.day0['skipped'] = skipped
 

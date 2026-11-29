@@ -68,8 +68,11 @@ def default_pool_size(key):
 
 
 def _tabpfn35(seed=0, n_estimators=8, device='auto'):
+    """TabPFN-3.5. On a CPU each estimator gets its own forward pass, so a progress bar moves after
+    each one; that is as fast there (metis/surrogates/tabpfn.py)."""
     from ..surrogates import TabPFNSurrogate
-    return TabPFNSurrogate(n_estimators=n_estimators, device=device, version='v3.5', random_state=seed)
+    return TabPFNSurrogate(n_estimators=n_estimators, device=device, version='v3.5', random_state=seed,
+                           one_estimator_per_pass=True)
 
 
 register_model('tabpfn35', 'TabPFN-3.5', _tabpfn35, max_variables=6000,

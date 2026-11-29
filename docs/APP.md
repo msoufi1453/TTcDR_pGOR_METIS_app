@@ -41,7 +41,7 @@ The same form serves a new campaign and every later round.
 | Part | What to enter |
 |---|---|
 | Model | TabPFN-3.5 (the only one for now; see [Adding a model](#adding-a-model)) |
-| Day 0 data (optional) | Results you already have: a CSV or Excel table with one column per variable and one for the measured value. Every measurement is a row; replicates of a recipe are rows with the same recipe. *Download a template* gives the right header for the variables in the form. Uploading fills in the variable rows from the columns, for you to adjust |
+| Day 0 data (optional) | Results you already have: a CSV or Excel table with one column per variable and one for the measured value. Every measurement is a row; replicates of a recipe are rows with the same recipe. Or a row holds the mean of a recipe's replicates, with their standard deviation and their number in two more columns (see [Replicates as a mean](#replicates-as-a-mean-with-their-standard-deviation)). *Download a template* gives the right header for the variables in the form. Uploading fills in the variable rows from the columns, for you to adjust, and picks the standard deviation and replicate columns by their names (changeable under the upload) |
 | Size of the round | Recipes per round (default 10) and replicates of each (default 1) |
 | Liquid handling | On by default: the smallest droplet (4 nL), the sample volume, the pipettable volume (empty: the whole sample) and the diluent. Each numeric variable then needs its stock concentration. With a pipettable volume below the sample volume, also a file of the concentrations inside the part that is not pipetted |
 | Variables | One row each: **continuous** (minimum, maximum), **discrete** (a number of steps, then that many values; at most 100) or **categorical** (a number of categories, then their names). A unit per numeric variable; units may differ between variables. Up to 6,000 variables with TabPFN |
@@ -73,7 +73,46 @@ nothing blocks the round; the form says what is missing.
 * **The ratio defaults to the tuned schedule** (docs/REPLAY.md, amendment 4): 0.5 in the
   first model-guided round, 1.0 afterwards. The slider runs from 0 to 1.
 * **Replicates are separate measurements for the model**: it sees every row, so it also
-  sees how much replicates scatter. Plots and "best so far" use the mean per recipe.
+  sees how much replicates scatter. A row that holds the mean of n replicates reaches it as
+  n values with exactly that mean and standard deviation (below). Plots and "best so far"
+  use the mean per recipe.
+* **Long computations show a progress bar**: what is running (fitting, scoring the
+  candidates, the fantasy batch recipe by recipe, each hill-climbing move, the prediction
+  of the chosen recipes, importance and interactions), how much of it is done, and about how
+  long is left once the pace is known. TabPFN reports each of its estimators; on a CPU it
+  runs them one at a time for that, which measured as fast as running them together
+  (28-35 s against 28-32 s for 1,000 candidates) and changes predictions by about 1e-6.
+  Hill-climbing's share is for the most moves allowed; it jumps ahead when the climbs stop
+  earlier. Changing something on the page meanwhile does not lose the work: the change
+  takes effect when it is done (`runner.fastReruns = false` in `.streamlit/config.toml`,
+  read when the app is started from this folder). Streamlit's **Stop** button (top right)
+  stops the computation at its next step.
+
+### Replicates as a mean with their standard deviation
+
+Replicates can be entered one per row (as before) or summarised: the mean in the result
+column, their **Standard deviation** (the sample standard deviation, n - 1 in the
+denominator, as Excel's STDEV.S) and their **Number of replicates**. Rows of single
+measurements leave both empty. The two ways can be mixed, also for one recipe.
+
+* **Day 0 data**: two more columns. The app picks them by name ("Standard deviation",
+  "SD", "sfGFP SD", "Std. dev."; "Number of replicates", "Replicates"; not "Replicate" or
+  "n", which often mean something else) and shows its choice under the upload, where it
+  can be changed; they are never made variables.
+* **The round's workbook** has both columns after the result. For a sample, either fill in
+  each replicate's row, or type the mean, standard deviation and number of replicates into
+  one of its rows and leave its other rows empty (or delete them); those empty rows are
+  then dropped when the workbook is read.
+* **Checks**: the number of replicates is a whole number from 1 to 1,000; a standard
+  deviation is 0 or more; a mean of 2 or more needs its standard deviation (0 if the
+  replicates were identical), and a standard deviation needs its number of replicates.
+* **Per recipe**, all rows are pooled into one mean, standard deviation and number of
+  replicates, exactly as if every replicate had its own row. The PCA map shows them
+  ("1.23 (mean of 3, SD 0.05)"), the Progress chart draws one standard deviation either side,
+  and *Results per recipe* under the Progress tab lists every recipe with a CSV download.
+* **The model** (TabPFN cannot take a measurement error per row) learns from a mean of n as
+  from n values evenly spread around it with exactly its standard deviation, so a recipe
+  weighs the same and shows the same scatter whichever way its replicates were entered.
 
 ### Liquid handling
 
@@ -141,9 +180,9 @@ number, the most common entry otherwise), so check it each round.
 | **Recipes** | The proposed recipes in an editable table: steps and categories from a list, continuous values by typing. Model-guided rounds show the predicted result and the range the model expects 80% of measurements to fall in; both update when a recipe is changed. With liquid handling an edit is rounded to whole droplets at once, and an edit that would not fit the sample is undone with a message. Below the table: the workbook download with its instructions |
 | **Pipetting information** | With liquid handling: one row per liquid, one column per well, in µL, in the layout of `iDOT_pipetting_sheet.csv` (1A = column 1, row A; wells fill column by column; 96 per plate). Downloads: the table as CSV and, after entering your initials, an iDOT protocol (`.idotx`, an XML file). Also the source plate (what to load) and the plate layout |
 | **PCA map** | Every recipe on the two directions along which the mapped recipes differ most. Measured recipes are blue, darker for a higher result, with a shape per round; proposed ones are bright green. Hovering a point identifies it ("Round 1 · Data point 3"); clicking it lists all its values, its result and the model's prediction with the 80% interval |
-| **Progress** | From two rounds with results on: every recipe's result by round and the best so far |
+| **Progress** | From two rounds with results on: every recipe's result by round (one standard deviation either side) and the best so far. *Results per recipe*: every measured recipe with its mean, standard deviation and number of replicates, also as CSV |
 | **Importance** | The drop in the model's R² on the measured recipes when a variable is shuffled between recipes |
-| **Interactions** | For each pair of variables, how far the effect of changing both is from the sum of the two single effects, in units of the result. 0 means they simply add up |
+| **Interactions** | For each pair of variables, how far the effect of changing both is from the sum of the two single effects, in units of the result. 0 means they simply add up. You choose the pairs: **all** variables (the default: every pair, none missed) or **only the most important** (how many: default 12; the importance ranking is computed first), and how many recipe pairs each value is averaged over (default 40 with a GPU, 15 without). The time estimate updates with the choice; each choice's result is kept. Shown as the 15 strongest pairs, a matrix of every pair (up to 60 variables) and a table, with both as CSV |
 
 The last four tabs are also on the set-up screen once there is data. Importance and
 interactions need a model call, so they are computed when their button is pressed.
@@ -171,7 +210,7 @@ Each round is downloaded as one Excel file, `METIS_<campaign>_round<N>.xlsx`:
 
 | Sheet | Content |
 |---|---|
-| **Experiments** | Every recipe so far, one row per measurement: Sample ID, Round, Data point, Replicate, Plate and Well (liquid handling), the variables with their units, the model's prediction and 80% interval, and the result. The new round's result cells are empty and highlighted |
+| **Experiments** | Every recipe so far, one row per measurement: Sample ID, Round, Data point, Replicate, Plate and Well (liquid handling), the variables with their units, the model's prediction and 80% interval, the result, and for a row that holds a mean its Standard deviation and Number of replicates. The new round's result cells are empty and highlighted |
 | **Instructions** | How to fill it in |
 | **Metadata** | Readable: seed, variables and ranges, liquid handling, and for every round its settings, software versions, timestamp and the PCA map's parameters |
 | **State** | The same, machine-readable. The app reads the campaign from it: leave it as it is |
@@ -180,7 +219,10 @@ To continue: type each result into the result column, save, upload under **Conti
 campaign**.
 
 * Every row needs a result; otherwise the upload is refused and the message lists the rows.
-  Delete the row of a measurement that failed.
+  Delete the row of a measurement that failed. A sample can instead be entered as one mean
+  with its standard deviation and number of replicates in one of its rows; its other rows
+  then stay empty ([Replicates as a mean](#replicates-as-a-mean-with-their-standard-deviation)).
+  Workbooks from before these two columns still load.
 * If what was pipetted differs from the recipe, correct the concentrations in the sheet
   (in all replicates of that Sample ID). The sheet is what the model learns from.
 * Extra columns (notes) are kept.
@@ -217,10 +259,22 @@ plan = campaign.pipetting()              # plan.csv(), plan.idot('MoS', 'round2'
 campaign.save('round2.xlsx')
 ```
 
-Also: `campaign.add_data(table)` (day 0 data), `campaign.redesign(variables, fill=...)`,
-`campaign.predict(recipes)`, `campaign.pca()`, `campaign.importance()`,
-`campaign.interactions()`, `campaign.progress()`, `campaign.snap(recipes)`.
-`metis.campaign.tutorial.campaign()` is the tutorial's campaign.
+Also: `campaign.add_data(table)` (day 0 data; `sd=` and `replicates=` name the columns of a
+mean's standard deviation and number of replicates, by default "Standard deviation" and
+"Number of replicates" when the table has them), `campaign.samples()` (one row per recipe:
+mean, standard deviation, number of replicates), `campaign.measurements`,
+`campaign.redesign(variables, fill=...)`, `campaign.predict(recipes)`, `campaign.pca()`,
+`campaign.importance()`, `campaign.interactions()`, `campaign.progress()`,
+`campaign.snap(recipes)`. `metis.campaign.tutorial.campaign()` is the tutorial's campaign.
+
+To follow a long computation, listen to `metis.progress`:
+
+```python
+from metis import progress
+
+with progress.listen(lambda done, text: print('{:.0%} {}'.format(done, text))):
+    batch = campaign.propose(10, fantasy=True)    # 3% Scoring 1,000 candidate recipes · estimator 2 of 8 ...
+```
 
 | Module | Contents |
 |---|---|
@@ -228,12 +282,13 @@ Also: `campaign.add_data(table)` (day 0 data), `campaign.redesign(variables, fil
 | `liquid` | `LiquidHandling`: droplets, volumes and the checks of the stocks |
 | `space` | `RecipeSpace`: drawing recipes (uniform, Latin hypercube), neighbours, encodings |
 | `campaign` | `Campaign` and `Proposal` |
+| `replicates` | A mean with its standard deviation and number of replicates: pooling per recipe, and the values the model learns from |
 | `models` | The model registry |
 | `batch` | Batch rules: distance penalty, fantasy batch, both together |
-| `analysis` | PCA map, importance, interactions, progress |
+| `analysis` | PCA map, importance, interactions (every pair; `interaction_rows`, `interaction_matrix`), progress |
 | `workbook` | Reading and writing the Excel file |
 | `pipetting` | The pipetting sheet and the iDOT protocol |
-| `day0` | Reading day 0 tables, guessing variables, the template |
+| `day0` | Reading day 0 tables, guessing variables and the standard deviation and replicate columns, the template |
 | `tutorial` | The Borkowski campaign and its simulated lab |
 
 ### Adding a model
@@ -253,12 +308,16 @@ register_model('xgboost', 'XGBoost ensemble (METIS v1)',
 ## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_campaign_api.py tests/test_gui.py
+.\.venv\Scripts\python.exe -m pytest tests/test_campaign_api.py tests/test_replicates_and_progress.py tests/test_gui.py
 ```
 
 * `tests/test_campaign_api.py`: the package, with a fast stand-in model; 40 random designs
   check that every draw is distinct, allowed, pipettable and inside the sample; one test
   (marked `tabpfn`) runs a round with the real TabPFN-3.5.
+* `tests/test_replicates_and_progress.py`: means with their standard deviation and number
+  of replicates (pooled statistics against every single value, the model's values, uploads,
+  the workbook, the checks), the progress reports, the progress chart and the progress bar
+  (a held-back rerun); one test (marked `tabpfn`) checks the report after each estimator.
 * `tests/test_gui.py`: the app, run headless through its three flows. Streamlit's test
   client cannot drive file uploaders or the editable table, so uploads are handed over the
   way the uploaders do it and table edits are tested through the function that handles them.

@@ -1103,8 +1103,9 @@ def test_workbook_round_trip_and_its_sheets():
     sheet = book['Experiments']
     header = [cell.value for cell in sheet[1]]
     assert header == ['Sample ID', 'Round', 'Data point', 'Replicate', 'Plate', 'Well', 'Mg (mM)', 'K (mM)', 'Promoter',
-                      'Predicted sfGFP', '80% interval low', '80% interval high', 'sfGFP']
-    results = [row[-1] for row in sheet.iter_rows(min_row=2)]
+                      'Predicted sfGFP', '80% interval low', '80% interval high', 'sfGFP', 'Standard deviation',
+                      'Number of replicates']
+    results = [row[12] for row in sheet.iter_rows(min_row=2)]
     assert [cell.value is None for cell in results] == [False] * 12 + [True] * 4
     assert all(cell.fill.start_color.rgb.endswith('FFF2CC') for cell in results[12:])        # highlighted to fill in
     meta = {row[0]: row[1] for row in book['Metadata'].iter_rows(values_only=True)}
@@ -1144,8 +1145,8 @@ def test_a_filled_in_workbook_is_read_as_the_user_left_it():
     def fill(sheet, book):
         for row, value in zip(range(6, 9), (1.5, '2,25', ' 3 ')):          # numbers, a decimal comma, spaces
             sheet.cell(row=row, column=13, value=value)
-        sheet.cell(row=1, column=14, value='Notes')
-        sheet.cell(row=6, column=14, value='=cloudy').data_type = 's'       # text that starts with "="
+        sheet.cell(row=1, column=16, value='Notes')                        # after the standard deviation columns
+        sheet.cell(row=6, column=16, value='=cloudy').data_type = 's'       # text that starts with "="
         sheet.cell(row=7, column=2, value='Round 2')
         sheet.cell(row=8, column=7, value=7.77)                            # what was actually pipetted
         sheet.insert_rows(5)                                               # a blank line in the middle
@@ -1333,6 +1334,37 @@ def test_interactions_are_zero_for_additive_models():
     assert len(campaign.interactions(variables=['Mg', 'K'])) == 1
 
 
+def test_every_pair_of_many_variables_in_chunks_and_as_a_matrix():
+    rng = np.random.default_rng(2)
+    X = rng.random((40, 9))
+    groups = [('v{}'.format(i), [i]) for i in range(8)] + [('w', [8])]
+    formula = Formula(lambda Z: Z[:, 0] * Z[:, 3] + 2 * Z[:, 5] * Z[:, 8] + Z[:, 1])
+    whole = analysis.interactions(formula, X, groups, n_pairs=12)
+    calls = []
+
+    class Counted(Formula):
+        def predict(self, Z):
+            calls.append(len(Z))
+            return super().predict(Z)
+
+    pieces = analysis.interactions(Counted(formula.formula), X, groups, n_pairs=12, chunk_cells=12 * 9 * 5)
+    assert len(whole) == 36                                             # every pair of the 9 variables
+    assert calls == [60] * 9 + [12] and sum(calls) == analysis.interaction_rows(9, 12)     # 46 blocks, 5 a call
+    pd.testing.assert_frame_equal(whole, pieces)                        # the same numbers, in pieces
+    assert {tuple(sorted(p)) for p in whole[['Variable A', 'Variable B']].head(2).to_numpy()} == {('v0', 'v3'),
+                                                                                                ('v5', 'w')}
+    square = analysis.interaction_matrix(whole, [name for name, _ in groups])
+    assert square.shape == (9, 9) and np.isnan(np.diag(square.to_numpy())).all()
+    assert np.allclose(square.to_numpy(), square.to_numpy().T, equal_nan=True)
+    assert square.loc['v0', 'v3'] == square.loc['v3', 'v0'] == whole['Interaction'].iloc[
+        int(np.flatnonzero((whole['Variable A'] == 'v0') & (whole['Variable B'] == 'v3'))[0])]
+    counts = analysis.interaction_matrix(whole, column='Pairs compared')
+    assert set(counts.index) == {name for name, _ in groups} and np.nanmax(counts.to_numpy()) <= 12
+    assert analysis.interaction_rows(27, 15) == 15 * (1 + 27 + 351)
+    campaign = measured_campaign(12, replicates=3, liquid=False)          # each recipe in three rows: counted once
+    assert campaign.interactions(n_pairs=40)['Pairs compared'].max() <= 40 and len(campaign.fit().X) == 36
+
+
 def test_pca_map():
     campaign = measured_campaign(15)
     pca = campaign.pca()
@@ -1377,10 +1409,11 @@ def test_day0_files_templates_and_guessed_variables():
 
     template = day0.template(design(), 'sfGFP')
     back = day0.read_table(template.encode('utf-8-sig'), 'template.csv')
-    assert list(back.columns) == ['Mg (mM)', 'K (mM)', 'Promoter', 'sfGFP'] and len(back) == 3
+    assert list(back.columns) == ['Mg (mM)', 'K (mM)', 'Promoter', 'sfGFP', col.SD, col.N] and len(back) == 3
     assert back.iloc[0, :3].tolist() == back.iloc[1, :3].tolist()            # the replicate pair
     campaign = Campaign(design(), target='sfGFP', model=FAST)
     assert campaign.add_data(back) == 3 and campaign.data[col.ID].tolist() == [1, 1, 2]
+    assert campaign.samples()[col.N].tolist() == [2, 3]                       # the third row: a mean of three
     assert 'Mg-glutamate (mM),Promoter,Result' in day0.template()
     excel = io.BytesIO()
     back.to_excel(excel, index=False)

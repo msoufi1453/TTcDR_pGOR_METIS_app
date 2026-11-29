@@ -21,11 +21,13 @@
 
 Modules: ``variables`` (what a recipe can change), ``liquid`` (droplets and volumes),
 ``space`` (drawing and encoding recipes), ``models`` (the model registry), ``batch``
-(batch rules), ``analysis`` (PCA map, importance, interactions), ``workbook`` (the Excel
-file), ``pipetting`` (pipetting sheet and iDOT protocol), ``day0`` (data from before the
-campaign) and ``tutorial`` (the Borkowski example). docs/APP.md describes the app.
+(batch rules), ``replicates`` (a result given as a mean with its standard deviation and
+number of replicates), ``analysis`` (PCA map, importance, interactions), ``workbook`` (the
+Excel file), ``pipetting`` (pipetting sheet and iDOT protocol), ``day0`` (data from before
+the campaign) and ``tutorial`` (the Borkowski example). Long computations report how far
+they are through ``metis.progress``. docs/APP.md describes the app.
 """
-from . import analysis, day0, pipetting, tutorial, workbook
+from . import analysis, day0, pipetting, replicates, tutorial, workbook
 from .campaign import Campaign, CampaignError, Fitted, Proposal
 from .liquid import Issue, LiquidHandling
 from .models import (DEFAULT_MODEL, MODELS, ModelSpec, default_pool_size, has_gpu, make_model, model_spec,
@@ -38,4 +40,4 @@ from .workbook import WorkbookError
 __all__ = ['Campaign', 'CampaignError', 'Categorical', 'Continuous', 'DEFAULT_MODEL', 'Discrete', 'Fitted',
            'IdotFile', 'Issue', 'LiquidHandling', 'MAX_LEVELS', 'MODELS', 'ModelSpec', 'PipettingPlan', 'Proposal',
            'RecipeSpace', 'VariableError', 'WorkbookError', 'analysis', 'day0', 'default_pool_size', 'has_gpu',
-           'make_model', 'model_spec', 'pipetting', 'register_model', 'tutorial', 'workbook']
+           'make_model', 'model_spec', 'pipetting', 'register_model', 'replicates', 'tutorial', 'workbook']

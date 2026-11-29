@@ -118,19 +118,30 @@ def map_legend(proposed_label, before=False, paths=False):
     return '<div style="font-size:0.85rem;margin-left:-14px">{}</div>'.format(''.join(items))
 
 
-def progress(samples, target, round_column, id_column, height=360):
-    """Every recipe's result by round, with the best so far as a line."""
-    data = samples[[id_column, round_column, target]].dropna()
-    data = pd.DataFrame({'id': data[id_column].to_numpy(), 'round': data[round_column].to_numpy(dtype=int),
-                         'value': data[target].to_numpy(dtype=float)})
+def measured(mean, sd=None, n=None):
+    """A result as text: "1.23" for one measurement, "1.23 (mean of 3, SD 0.05)" for several."""
+    if n is None or pd.isna(n) or int(n) < 2:
+        return number(mean)
+    return '{} (mean of {}, SD {})'.format(number(mean), int(n), number(sd))
+
+
+def progress(samples, target, round_column, id_column, sd_column=None, n_column=None, height=360):
+    """Every recipe's result by round, with the best so far as a line. With ``sd_column``, a bar
+    spans one standard deviation either side of each recipe that has one (``n_column``: their number)."""
+    rows = samples.dropna(subset=[target])
+    data = pd.DataFrame({'id': rows[id_column].to_numpy(), 'round': rows[round_column].to_numpy(dtype=int),
+                         'value': rows[target].to_numpy(dtype=float)})
+    sd = rows[sd_column].to_numpy(dtype=float) if sd_column else np.full(len(rows), np.nan)
+    n = rows[n_column].to_numpy() if n_column else np.ones(len(rows))
+    data['low'], data['high'] = data['value'] - sd, data['value'] + sd
     spread = (data['id'].to_numpy() * 0.6180339887) % 1.0                 # a fixed jitter per recipe
     data['position'] = data['round'] + (spread - 0.5) * 0.5
     data['series'] = 'One recipe'
     best = data.groupby('round', as_index=False)['value'].max().sort_values('round')
     best['value'] = best['value'].cummax()
     best['position'], best['series'] = best['round'].astype(float), 'Best so far'
-    for frame in (data, best):
-        frame['text'] = [number(v) for v in frame['value']]
+    data['text'] = [measured(v, s, k) for v, s, k in zip(data['value'], sd, n)]
+    best['text'] = [number(v) for v in best['value']]
     rounds = sorted(int(r) for r in data['round'].unique())
     x = alt.X('position:Q', title='Round', axis=alt.Axis(values=rounds, format='d', grid=False),
               scale=alt.Scale(domain=[min(rounds) - 0.5, max(rounds) + 0.5]))
@@ -139,10 +150,16 @@ def progress(samples, target, round_column, id_column, height=360):
                                                                  range=[BLUE, MUTED]))
     tip = [alt.Tooltip('series:N', title=' '), alt.Tooltip('round:Q', title='Round'),
            alt.Tooltip('text:N', title=target)]
-    dots = alt.Chart(data).mark_circle(size=55, opacity=0.8).encode(x=x, y=y, color=colour, tooltip=tip)
-    line = alt.Chart(best).mark_line(strokeWidth=2, interpolate='step-after').encode(x=x, y=y, color=colour)
-    marks = alt.Chart(best).mark_point(size=70, filled=True, opacity=1).encode(x=x, y=y, color=colour, tooltip=tip)
-    return alt.layer(dots, line, marks).properties(height=height)
+    layers = []
+    spreads = data.dropna(subset=['low'])
+    if len(spreads):
+        layers.append(alt.Chart(spreads).mark_rule(opacity=0.45).encode(
+            x=x, y=alt.Y('low:Q', title=target, scale=alt.Scale(zero=False)), y2='high:Q', color=colour, tooltip=tip))
+    layers.append(alt.Chart(data).mark_circle(size=55, opacity=0.8).encode(x=x, y=y, color=colour, tooltip=tip))
+    layers.append(alt.Chart(best).mark_line(strokeWidth=2, interpolate='step-after').encode(x=x, y=y, color=colour))
+    layers.append(alt.Chart(best).mark_point(size=70, filled=True, opacity=1).encode(x=x, y=y, color=colour,
+                                                                                    tooltip=tip))
+    return alt.layer(*layers).properties(height=height)
 
 
 def ranking(values, title, top=20):
@@ -156,3 +173,34 @@ def ranking(values, title, top=20):
         tooltip=[alt.Tooltip('name:N', title=' '), alt.Tooltip('text:N', title=title)])
     bars = base.mark_bar(color=BLUE, cornerRadiusEnd=4, height={'band': 0.7})
     return bars.properties(height=max(120, 26 * len(data) + 40))
+
+
+def matrix(square, title, pairs=None, cell=None):
+    """A symmetric matrix (a DataFrame with the same names as rows and columns) as a heat map:
+    darker = larger; the diagonal is a faint grey (on a dark page an empty cell would look like
+    the darkest value). ``pairs``: an optional matrix of how many recipe pairs each value comes
+    from, for the tooltip."""
+    names = [str(n) for n in square.index]
+    long = square.copy()
+    long.index, long.columns = names, names
+    data = long.stack(future_stack=True).rename('value').reset_index()
+    data.columns = ['row', 'column', 'value']
+    data = data[data['row'] != data['column']].dropna(subset=['value'])
+    data['text'] = [number(v, 3) for v in data['value']]
+    tips = [alt.Tooltip('row:N', title='Variable'), alt.Tooltip('column:N', title='with'),
+            alt.Tooltip('text:N', title=title)]
+    if pairs is not None:
+        counts = pairs.copy()
+        counts.index, counts.columns = names, names
+        data['pairs'] = [int(counts.loc[r, c]) if pd.notna(counts.loc[r, c]) else 0
+                         for r, c in zip(data['row'], data['column'])]
+        tips.append(alt.Tooltip('pairs:Q', title='Recipe pairs compared'))
+    cell = cell or max(14, min(36, 640 // max(len(names), 1)))
+    x = alt.X('column:N', sort=names, title=None, axis=alt.Axis(labelLimit=180, labelOverlap=False, labelAngle=-45))
+    y = alt.Y('row:N', sort=names, title=None, axis=alt.Axis(labelLimit=180, labelOverlap=False))
+    diagonal = alt.Chart(pd.DataFrame({'row': names, 'column': names})).mark_rect(
+        color=MUTED, opacity=0.2, stroke='white', strokeWidth=0.5).encode(x=x, y=y)
+    heat = alt.Chart(data).mark_rect(stroke='white', strokeWidth=0.5).encode(
+        x=x, y=y, color=alt.Color('value:Q', title=title, scale=alt.Scale(scheme='blues', domainMin=0)),
+        tooltip=tips)
+    return alt.layer(diagonal, heat).properties(width=cell * len(names), height=cell * len(names))

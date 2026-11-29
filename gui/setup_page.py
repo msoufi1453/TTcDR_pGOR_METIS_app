@@ -4,7 +4,7 @@ import streamlit as st
 
 from metis.campaign import MODELS, Campaign, CampaignError, VariableError, day0, has_gpu, model_spec
 
-from . import form, insight, state, texts
+from . import form, insight, progress_bar, state, texts
 
 MAX_SAMPLES, MAX_REPLICATES = 960, 12
 
@@ -16,7 +16,7 @@ def known_columns():
         data = ss.base.data
         return {name for name in data.columns if data[name].notna().all()}
     if ss.day0 is not None:
-        return set(ss.day0['frame'].columns) - {ss.get('f_day0_target')}
+        return set(ss.day0['frame'].columns) - {ss.get('f_day0_target')} - set(state.day0_details())
     return None
 
 
@@ -40,7 +40,8 @@ def build_campaign(design):
         campaign = Campaign(design.variables, target=target, liquid_handling=design.liquid, model=state.model_key(),
                             seed=int(ss.f_seed), name=ss.f_name, model_options=model_options())
         if ss.day0 is not None:
-            campaign.add_data(ss.day0['frame'], fill=design.fill)
+            sd, replicates = state.day0_details()
+            campaign.add_data(ss.day0['frame'], fill=design.fill, sd=sd, replicates=replicates)
         return campaign, None
     except (VariableError, CampaignError) as error:
         return None, str(error)
@@ -50,7 +51,9 @@ def _day0_section(design):
     ss = st.session_state
     st.subheader('Day 0 data (optional)')
     st.caption('Results you already have. A CSV or Excel table: one column per variable, one for the measured '
-               'value, and one row per measurement (replicates of a recipe are rows of their own).')
+               'value, and one row per measurement (replicates of a recipe are rows of their own). Or one row for '
+               'the mean of a recipe\'s replicates, with their standard deviation and their number in two more '
+               'columns.')
     left, right = st.columns([3, 1])
     upload = left.file_uploader('Upload day 0 data', type=['csv', 'xlsx'], key='u_day0_{}'.format(ss.uploads))
     if upload is not None and ss.get('day0_file') != upload.file_id:
@@ -60,8 +63,9 @@ def _day0_section(design):
     target = ss.get('f_day0_target') if ss.day0 is not None else ss.f_target
     right.download_button('Download a template', day0.template(design.variables, target).encode('utf-8-sig'),
                           file_name='day0_template.csv', mime='text/csv', key='d_template',
-                          help='A CSV with the right header for the variables below and three example rows '
-                               '(the first two are a replicate pair). Replace the example rows with your data.',
+                          help='A CSV with the right header for the variables below and three example rows: the '
+                               'first two are a replicate pair, the third the mean of three replicates with their '
+                               'standard deviation. Replace the example rows with your data.',
                           use_container_width=True)
     if ss.day0_error:
         st.error(ss.day0_error)
@@ -79,6 +83,12 @@ def _day0_section(design):
                            'become discrete, other numeric columns continuous, text columns categorical.',
                       use_container_width=True)
     columns[2].button('Remove day 0 data', key='b_remove_day0', on_click=state.remove_day0, use_container_width=True)
+    options = state.day0_detail_options()
+    details = st.columns(2)
+    details[0].selectbox('Column with the standard deviation (optional)', options, key='f_day0_sd',
+                         format_func=_column_name, help=texts.DAY0_SD_HELP)
+    details[1].selectbox('Column with the number of replicates (optional)', options, key='f_day0_n',
+                         format_func=_column_name, help=texts.DAY0_N_HELP)
     for column, reason in ss.day0.get('skipped') or []:
         st.caption('Column "{}" was not made a variable: {}.'.format(column, reason))
     with st.expander('Preview'):
@@ -89,12 +99,18 @@ def _day0_section(design):
                    'from the day 0 data and chooses round 1 with the exploration/exploitation settings below.')
 
 
+def _column_name(column):
+    """A choice of the day 0 detail columns: a column's name, or "none"."""
+    return 'none' if column is None else column
+
+
 def _data_summary(base):
     best = base.best()
     columns = st.columns(4)
     columns[0].metric('Rounds with results', len([r for r in base.rounds if r > 0]) or '–')
     columns[1].metric('Recipes measured', base.data['Sample ID'].nunique())
-    columns[2].metric('Measurements', len(base.measured))
+    columns[2].metric('Measurements', base.measurements, help='Replicates count one each, also when a row holds '
+                                                              'their mean.')
     columns[3].metric('Best {} so far'.format(base.target), '–' if best is None else '{:.4g}'.format(best[base.target]))
 
 
@@ -261,25 +277,28 @@ def _advanced_section(guided):
                                        insight.duration(int(ss.f_pool))))
 
 
-def generate(campaign, guided):
-    """Propose the round and open the round screen. Returns an error message, or None."""
+def generate(campaign, guided, slot):
+    """Propose the round, with a progress bar in ``slot``, and open the round screen. Returns an
+    error message, or None."""
     ss = st.session_state
     options = {'n_samples': int(ss.f_samples), 'guided': guided}
     if guided:
         options.update(exploitation=float(ss.f_exploit), fantasy=bool(ss.f_fantasy), pool_size=int(ss.f_pool),
                        penalty=float(ss.f_penalty) if ss.f_penalty_on else None)
-    try:
-        proposal = campaign.propose(**options)
-    except (CampaignError, VariableError) as error:
-        return str(error)
-    except Exception as error:      # the model's own failures (no licence, no memory) are shown, not thrown
-        return 'The model could not run: {}: {}'.format(type(error).__name__, error)
-    ss.round = {'campaign': campaign, 'proposal': proposal, 'climbed': None, 'replicates': int(ss.f_replicates),
-                'tables': {'plain': proposal.table}, 'edits': {'plain': 0, 'climbed': 0}, 'version': 0,
-                'staged': {}}
-    ss.r_hill = False
-    ss.notice = None
-    state.go('round')
+    start = 'Fitting the model (the first round also loads it)...' if guided else 'Drawing the Latin hypercube...'
+    with progress_bar.shown(slot, start):           # the round is stored inside: a click meanwhile does not lose it
+        try:
+            proposal = campaign.propose(**options)
+        except (CampaignError, VariableError) as error:
+            return str(error)
+        except Exception as error:      # the model's own failures (no licence, no memory) are shown, not thrown
+            return 'The model could not run: {}: {}'.format(type(error).__name__, error)
+        ss.round = {'campaign': campaign, 'proposal': proposal, 'climbed': None, 'replicates': int(ss.f_replicates),
+                    'tables': {'plain': proposal.table}, 'edits': {'plain': 0, 'climbed': 0}, 'version': 0,
+                    'staged': {}}
+        ss.r_hill = False
+        ss.notice = None
+        state.go('round')
     return None
 
 
@@ -310,11 +329,7 @@ def _form(design, campaign, message):
     number = campaign.next_round if campaign is not None else (base.next_round if base is not None else 1)
     if st.button('Generate round {} data'.format(number), type='primary', key='b_generate',
                  disabled=not (ready and campaign is not None)):
-        wait = ('Fitting the model and scoring {:,} candidates ({})...'.format(int(ss.f_pool),
-                                                                                insight.duration(int(ss.f_pool)))
-                if guided else 'Drawing the Latin hypercube...')
-        with st.spinner(wait):
-            error = generate(campaign, guided)
+        error = generate(campaign, guided, st.empty())
         if not error:
             return True
         st.error(error)

@@ -5,6 +5,7 @@ the way the uploaders do it (``inbox_workbook``, ``inbox_day0`` in the session s
 table edits are tested through ``round_page.apply_edit``.
 """
 import numpy as np
+import pandas as pd
 import pytest
 
 pytest.importorskip('streamlit')
@@ -213,10 +214,44 @@ def test_continue_needs_every_result_then_guides_the_next_round():
     assert first.data.iloc[:12][campaign.names].equals(campaign.data[campaign.names])
 
     ok(at.button(key='b_importance_round').click().run())
+    assert at.radio(key='i_scope_round').value == 'all'                 # every pair by default
+    ok(at.number_input(key='i_pairs_round').set_value(20).run())
     ok(at.button(key='b_interactions_round').click().run())
     analysis = at.session_state['analysis']
-    assert set(analysis['importance'].index) == {'Mg', 'K', 'Promoter'} and len(analysis['interactions']) == 3
-    assert 'b_importance_round' not in keys(at.button)                   # computed: the buttons are gone
+    (choice, result), = analysis['interactions'].items()
+    assert set(analysis['importance'].index) == {'Mg', 'K', 'Promoter'} and choice == ('all', 3, 20)
+    assert len(result['table']) == 3 and result['names'] == ['Mg', 'K', 'Promoter']
+    assert result['table']['Pairs compared'].max() <= 20
+    assert 'b_importance_round' not in keys(at.button) and 'b_interactions_round' not in keys(at.button)
+    downloads = {button.proto.label for button in at.get('download_button')}
+    assert {'Download the pairs (.csv)', 'Download the matrix (.csv)'} <= downloads
+    ok(at.radio(key='i_scope_round').set_value('top').run())             # only the two most important: one pair
+    assert at.number_input(key='i_top_round').value == 2 and 'b_interactions_round' in keys(at.button)
+    ok(at.button(key='b_interactions_round').click().run())
+    results = at.session_state['analysis']['interactions']
+    top = results[('top', 2, 20)]
+    assert len(results) == 2 and len(top['table']) == 1 and top['names'] == list(analysis['importance'].index[:2])
+    ok(at.radio(key='i_scope_round').set_value('all').run())             # the first result is kept
+    assert 'b_interactions_round' not in keys(at.button)
+
+
+def test_the_interaction_matrix_chart():
+    from gui import charts
+    from metis.campaign import analysis
+    table = pd.DataFrame({'Variable A': ['Mg', 'Mg', 'K'], 'Variable B': ['K', 'Promoter', 'Promoter'],
+                          'Interaction': [0.5, 0.1, 0.25], 'Pairs compared': [12, 9, 15]})
+    names = ['Mg', 'K', 'Promoter']
+    spec = charts.matrix(analysis.interaction_matrix(table, names), 'Interaction',
+                         analysis.interaction_matrix(table, names, 'Pairs compared')).to_dict()
+    diagonal, heat = spec['layer']
+    cells = pd.DataFrame(spec['datasets'][heat['data']['name']])
+    assert heat['mark']['type'] == 'rect' and len(cells) == 6                       # both halves
+    assert set(zip(cells['row'], cells['column'], cells['value'], cells['pairs'])) == {
+        ('Mg', 'K', 0.5, 12), ('K', 'Mg', 0.5, 12), ('Mg', 'Promoter', 0.1, 9), ('Promoter', 'Mg', 0.1, 9),
+        ('K', 'Promoter', 0.25, 15), ('Promoter', 'K', 0.25, 15)}
+    grey = pd.DataFrame(spec['datasets'][diagonal['data']['name']])
+    assert (grey['row'] == grey['column']).all() and list(grey['row']) == names    # the diagonal: grey, no value
+    assert heat['encoding']['x']['sort'] == names and heat['encoding']['y']['sort'] == names
 
 
 def test_a_new_variable_needs_its_value_in_the_earlier_rounds():
@@ -295,6 +330,41 @@ def test_day0_data_makes_the_variables_and_guides_round_one():
     at.session_state['inbox_day0'] = ('broken.csv', b'only text\nno numbers\n')
     ok(at.run())
     assert at.session_state['day0'] is None and 'Could not read "broken.csv"' in at.error[0].value
+
+
+DAY0_MEANS = ('Mg (mM),K (mM),Promoter,sfGFP,sfGFP SD,Number of replicates\n'
+              '1,40,T7,1.0,,\n1,40,T7,1.2,,\n3,80,T3,2.0,0.1,3\n5,40,T3,1.5,,\n7,80,T7,2.5,0.2,2\n9,40,T7,3.0,,\n')
+
+
+def test_day0_data_with_means_standard_deviations_and_replicates():
+    at = start()
+    ok(at.button(key='b_new').click().run())
+    at.session_state['inbox_day0'] = ('means.csv', DAY0_MEANS.encode())
+    ok(at.run())
+    assert at.selectbox(key='f_day0_target').value == 'sfGFP'                       # not the last numeric column
+    assert (at.selectbox(key='f_day0_sd').value, at.selectbox(key='f_day0_n').value) == ('sfGFP SD',
+                                                                                          'Number of replicates')
+    rows = at.session_state['rows']
+    assert [at.text_input(key='row{}_name'.format(r)).value for r in rows] == ['Mg', 'K', 'Promoter']
+    at.number_input(key='row{}_stock'.format(rows[0])).set_value(500.0)
+    at.number_input(key='row{}_stock'.format(rows[1])).set_value(4000.0)
+    ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
+    assert not at.error and not at.button(key='b_generate').disabled
+    ok(at.selectbox(key='f_day0_sd').set_value(None).run())                         # the means then lack a spread
+    assert 'Line 4: 3 replicates but no standard deviation' in at.error[0].value
+    ok(at.selectbox(key='f_day0_sd').set_value('sfGFP SD').run())
+    assert not at.error
+    ok(at.button(key='b_generate').click().run())
+    campaign = at.session_state['round']['campaign']
+    assert campaign.measurements == 9 and campaign.samples()[col.N].tolist() == [2, 3, 1, 2, 1]
+    assert campaign.samples()[col.SD].iloc[[1, 3]].tolist() == [0.1, 0.2] and not at.get('progress')
+    ok(at.button(key='b_back').click().run())
+    assert any(e.label.startswith('Results per recipe') for e in at.expander)        # the Progress tab's table
+
+    at.session_state['inbox_workbook'] = campaign.to_workbook()                     # continue from the day 0 data
+    ok(at.run())
+    assert at.session_state['mode'] == 'continue' and at.metric[2].value == '9'      # measurements, replicates counted
+    assert at.session_state['base'].samples()[col.N].tolist() == [2, 3, 1, 2, 1]
 
 
 def test_tutorial_runs_two_rounds_with_the_simulated_lab():

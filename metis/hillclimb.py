@@ -8,12 +8,14 @@ dataset's own notion of a neighbour), stopping at a local maximum of the score o
 
 Moves stay on the grid and inside the feasible set, so no rounding is needed, and the
 score is the same one the selector uses (e.g. UCB). All neighbours of all climbers are
-scored in one model call per step, and every scored recipe is cached.
+scored in one model call per step, and every scored recipe is cached. Each step is one
+part of ``metis.progress`` (a climb that stops early leaves the rest of its share undone).
 """
 from dataclasses import dataclass
 
 import numpy as np
 
+from . import progress
 from .acquisition import rank_descending
 from .surrogates import Prediction
 
@@ -45,7 +47,8 @@ def climb(space, surrogate, acquisition, pool, pool_prediction, measured_keys=()
     pool_keys = space.keys(pool)
     cache = {k: (pool_prediction.mean[i], pool_prediction.std[i], scores[i]) for i, k in enumerate(pool_keys)}
     tol = 1e-12 * (np.abs(scores).max() + 1.0)
-    for _ in range(max_steps):
+    tried = 0               # moves looked for so far (one per active climb and step), for the progress share
+    for step in range(max_steps):
         owners, rows = [], []
         for i in np.flatnonzero(active):
             nb = space.neighbors(current[i])
@@ -57,15 +60,19 @@ def climb(space, surrogate, acquisition, pool, pool_prediction, measured_keys=()
         rows, owners = np.array(rows, dtype=pool.dtype), np.array(owners)
         keys = space.keys(rows)
         todo = sorted({j for j, k in enumerate(keys) if k not in cache}, key=lambda j: keys[j])
-        if todo:
-            first = {}
-            for j in todo:
-                first.setdefault(keys[j], j)
-            unique = list(first.values())
-            p = surrogate.predict(space.features(rows[unique]))
-            s = np.asarray(acquisition(p, best_y=best_y), float)
-            for n, j in enumerate(unique):
-                cache[keys[j]] = (p.mean[n], p.std[n], s[n])
+        busy = int(active.sum())
+        most = tried + busy * (max_steps - step)            # moves still possible: the share shrinks as climbs stop
+        with progress.part(tried / most, (tried + busy) / most, 'move {} of at most {}, {} of {} climbs still '
+                           'improving'.format(step + 1, max_steps, busy, len(starts))):
+            if todo:
+                first = {}
+                for j in todo:
+                    first.setdefault(keys[j], j)
+                unique = list(first.values())
+                p = surrogate.predict(space.features(rows[unique]))
+                s = np.asarray(acquisition(p, best_y=best_y), float)
+                for n, j in enumerate(unique):
+                    cache[keys[j]] = (p.mean[n], p.std[n], s[n])
         nb_scores = np.array([cache[k][2] for k in keys])
         moved = np.zeros(len(starts), dtype=bool)
         for i in np.flatnonzero(active):
@@ -80,6 +87,7 @@ def climb(space, surrogate, acquisition, pool, pool_prediction, measured_keys=()
                 moved[i] = True
             else:
                 active[i] = False
+        tried += busy
         if not moved.any():
             break
     capped = steps >= max_steps

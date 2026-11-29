@@ -7,6 +7,7 @@ two together.
 """
 import numpy as np
 
+from .. import progress
 from ..acquisition import SequentialFantasy, SoftPenalty, TopK
 from ..acquisition.selectors import BatchSelector, Selection, _best_available
 
@@ -49,7 +50,8 @@ class PenalizedFantasy(BatchSelector):
         self.radius = float(radius)
 
     def select(self, ctx, k):
-        """Greedy fantasy picks whose weights are also multiplied by the distance penalty."""
+        """Greedy fantasy picks whose weights are also multiplied by the distance penalty. Each
+        refit and prediction is one part of ``metis.progress``."""
         if ctx.embedding is None:
             raise ValueError('PenalizedFantasy needs candidate coordinates (embedding)')
         E = np.asarray(ctx.embedding, dtype=float)
@@ -59,9 +61,10 @@ class PenalizedFantasy(BatchSelector):
         chosen, fantasies, picked_scores = [], [], []
         for j in range(k):
             if j:
-                model = ctx.surrogate.clone()
-                model.refit(np.vstack([X_obs, ctx.candidates[chosen]]), np.concatenate([y_obs, fantasies]))
-                prediction = model.predict(ctx.candidates)
+                with progress.part((j - 1) / (k - 1), j / (k - 1), 'recipe {} of {}'.format(j + 1, k)):
+                    model = ctx.surrogate.clone()
+                    model.refit(np.vstack([X_obs, ctx.candidates[chosen]]), np.concatenate([y_obs, fantasies]))
+                    prediction = model.predict(ctx.candidates)
             scores = np.asarray(ctx.acquisition(prediction, best_y=ctx.best_y), dtype=float)
             weight = (scores - scores.min() + 1e-12 * (np.abs(scores).max() + 1.0)) * penalty
             i = _best_available(weight, ctx, set(chosen))

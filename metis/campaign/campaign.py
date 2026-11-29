@@ -15,8 +15,11 @@
     batch = campaign.propose(10)            # model-guided: predictions and 80% intervals
 
 Rounds are numbered from 1. Round 0 is data that existed before the campaign ("day 0",
-``add_data``). Every measurement has its own row; replicates of a recipe share its
-``Sample ID``.
+``add_data``). Replicates of a recipe share its ``Sample ID``: each in a row of its own,
+or summarised in one row as their mean with the ``Standard deviation`` and ``Number of
+replicates`` columns (``metis.campaign.replicates``).
+
+Long computations report how far they are through ``metis.progress``.
 """
 import copy
 import datetime
@@ -27,12 +30,13 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .. import hillclimb
+from .. import hillclimb, progress
 from ..acquisition import UCB
 from ..optimize import suggest
 from ..surrogates import Prediction
 from . import analysis, workbook
 from . import columns as col
+from . import replicates as reps
 from .batch import make_selector, penalty_radius, spacing
 from .liquid import Issue, LiquidHandling, is_pipetted
 from .models import DEFAULT_MODEL, MODELS, default_pool_size, make_model, model_spec
@@ -140,6 +144,25 @@ def _whole(values, what, where):
     return np.array(out, dtype=np.int64)
 
 
+def _check_details(results, sds, counts, where):
+    """Check the standard deviation and number of replicates of every row with a result: a whole
+    number of replicates from 1 to 1,000, a standard deviation of 0 or more, and the two together
+    for a mean of two or more measurements (NaN = an empty cell)."""
+    for i in np.flatnonzero(~np.isnan(results)):
+        n, s = counts[i], sds[i]
+        if not np.isnan(n) and not (1 <= n <= reps.MAX_PER_ROW and n == int(n)):
+            raise CampaignError('{}: the number of replicates must be a whole number from 1 to {:,}, not {:g}.'.format(
+                where[i], reps.MAX_PER_ROW, n))
+        if not np.isnan(s) and s < 0:
+            raise CampaignError('{}: a standard deviation cannot be negative.'.format(where[i]))
+        if not np.isnan(n) and n >= 2 and np.isnan(s):
+            raise CampaignError('{}: {:g} replicates but no standard deviation. Enter it (0 if they were all the same), '
+                                'or give each replicate a row of its own.'.format(where[i], n))
+        if (np.isnan(n) or n < 2) and s > 0:
+            raise CampaignError('{}: a standard deviation needs the number of replicates it comes from (at least '
+                                '2).'.format(where[i]))
+
+
 @dataclass
 class Fitted:
     """A model fitted to the campaign's measurements, with the space that encodes recipes for it."""
@@ -207,20 +230,27 @@ class Proposal:
     def climb(self, n_starts=None, max_steps=20):
         """The same round with hill-climbing: the best-scoring candidates move step by step to
         better-scoring neighbours, the end points join the candidates, and the batch is
-        chosen again. ``before`` on the result is this proposal, to compare or go back."""
+        chosen again. ``before`` on the result is this proposal, to compare or go back.
+        Reports its moves, the fantasy picks and the prediction through ``metis.progress``."""
         if self._scored is None:
             raise CampaignError('Hill-climbing needs a model-guided round.')
         scored, space = self._scored, self._scored.fitted.space
         n = int(self.settings['n_samples'])
-        n_starts = int(n_starts or n)
-        climbed = hillclimb.climb(space, scored.fitted.model, scored.acquisition, scored.pool, scored.prediction,
-                                  scored.exclude, best_y=scored.best_y, n_starts=n_starts, max_steps=int(max_steps))
+        n_starts, max_steps = int(n_starts or n), int(max_steps)
+        climbing, choosing, predicting = progress.shares(_climb_costs(space, scored.pool, len(scored.fitted.y), n,
+                                                                      n_starts, max_steps, scored.fantasy))
+        with progress.part(*climbing, 'Hill-climbing from the {} best candidates'.format(min(n_starts,
+                                                                                            len(scored.pool)))):
+            climbed = hillclimb.climb(space, scored.fitted.model, scored.acquisition, scored.pool, scored.prediction,
+                                      scored.exclude, best_y=scored.best_y, n_starts=n_starts, max_steps=max_steps)
         pool, prediction = scored.pool, scored.prediction
         if len(climbed.new):
             pool = np.vstack([pool, climbed.new])
             prediction = Prediction(np.concatenate([prediction.mean, climbed.new_prediction.mean]),
                                     np.concatenate([prediction.std, climbed.new_prediction.std]))
-        chosen = scored.pick(pool, prediction, n)
+        with progress.part(*choosing, 'Fantasy batch, chosen again with the climbed recipes' if scored.fantasy else
+                           'Choosing the batch again'):
+            chosen = scored.pick(pool, prediction, n)
         recipes = space.decode(pool[chosen])
         starts = dict(zip(reversed(space.keys(climbed.ends)), reversed(range(len(climbed.ends)))))   # first climb wins
         found = []
@@ -230,19 +260,33 @@ class Proposal:
                 found.append({col.POINT: point, 'Moves': int(climbed.steps[start]),
                               **{'start ' + name: value for name, value in
                                  space.decode(climbed.starts[[start]]).iloc[0].items()}})
-        settings = {**self.settings, 'hill_climb': True, 'climb_starts': n_starts, 'climb_max_moves': int(max_steps),
+        settings = {**self.settings, 'hill_climb': True, 'climb_starts': n_starts, 'climb_max_moves': max_steps,
                     'climb_moves': [int(s) for s in climbed.steps], 'climb_new_recipes': int(len(climbed.new)),
                     'climbed_in_batch': len(found)}
-        return Proposal(self.campaign, self.round, True, recipes, self.campaign.predict(recipes, scored.fitted),
-                        settings, list(self.warnings), before=self, moves=pd.DataFrame(found), _scored=scored)
+        with progress.part(*predicting, 'Predicting the {} chosen recipes'.format(len(recipes))):
+            prediction = self.campaign.predict(recipes, scored.fitted)
+        return Proposal(self.campaign, self.round, True, recipes, prediction, settings, list(self.warnings),
+                        before=self, moves=pd.DataFrame(found), _scored=scored)
+
+
+def _climb_costs(space, pool, n_train, n, n_starts, max_steps, fantasy):
+    """Rough work of hill-climbing's three parts, for the progress bar: the climbs (at most
+    ``max_steps`` model calls on the climbers' neighbours), choosing the batch again (a fantasy
+    batch scores every candidate once per further recipe) and predicting the batch. A model call
+    costs about as much as the rows it reads, the training rows included (TabPFN)."""
+    neighbours = len(space.neighbors(pool[0])) if len(pool) else 0
+    climbing = max_steps * (n_train + min(n_starts, len(pool)) * neighbours)
+    choosing = (n - 1) * (n_train + len(pool) + n_starts) if fantasy else 0
+    return [climbing, choosing, n_train + n]
 
 
 class Campaign:
     """A campaign: variables, target, optional liquid handling, model, and one data table.
 
-            ``data`` has one row per measurement and the columns ``columns`` lists: bookkeeping
-            (Sample ID, Round, Data point, Replicate, Plate, Well), one per variable, ``extra``
-            (removed variables, notes), the prediction columns and the result (``target``).
+            ``data`` has one row per measurement, or per mean of replicates, and the columns
+            ``columns`` lists: bookkeeping (Sample ID, Round, Data point, Replicate, Plate, Well),
+            one per variable, ``extra`` (removed variables, notes), the prediction columns, the
+            result (``target``) and, for a mean, its Standard deviation and Number of replicates.
             ``history`` holds one JSON-ready record per generated round (settings, versions,
             PCA map). Typical cycle: ``propose`` -> ``add_round`` -> ``save`` -> fill in results
             -> ``load`` -> ``propose`` ... ``add_data`` adds measurements that already exist.
@@ -273,12 +317,13 @@ class Campaign:
     @property
     def columns(self):
         """Every column of ``data``, in order."""
-        return list(col.BOOKKEEPING) + self.names + self.extra + col.prediction_columns(self.target) + [self.target]
+        return list(col.BOOKKEEPING) + self.names + self.extra + col.prediction_columns(self.target) + [self.target] + \
+            list(col.RESULT_DETAILS)
 
     def _table(self, values, n=0):
         """A data table with every column, typed; columns missing from ``values`` are empty."""
         numeric = {v.name for v in self.variables if v.numeric} | set(col.prediction_columns(self.target)) | \
-            {self.target}
+            {self.target} | set(col.RESULT_DETAILS)
         whole = {col.ID, col.ROUND, col.POINT, col.REPLICATE}
         table = {}
         for name in self.columns:
@@ -359,21 +404,31 @@ class Campaign:
         return self.data[self.data[self.target].notna()]
 
     @property
+    def measurements(self):
+        """How many measurements the results stand for: one per row, or a summary row's replicates."""
+        return int(reps.counts(self.measured[col.N]).sum())
+
+    @property
     def pending(self):
         """Rows still waiting for a result."""
         return self.data[self.data[self.target].isna()]
 
     def samples(self):
-        """One row per recipe: its round, data point and variables, the mean of its results
-        (``self.target``) and how many there are (``Results``)."""
+        """One row per recipe: its round, data point, variables and prediction, the mean of its
+        results (``self.target``), their standard deviation (``Standard deviation``; from two
+        measurements) and how many measurements there are (``Number of replicates``; 0 before
+        the first). Replicates in rows of their own and summary rows are pooled
+        (``metis.campaign.replicates``)."""
         keep = [col.ID, col.ROUND, col.POINT] + self.names + col.prediction_columns(self.target)
         if not len(self.data):
-            return pd.DataFrame(columns=keep + [self.target, 'Results'])
+            return pd.DataFrame(columns=keep + [self.target, col.SD, col.N])
         first = self.data.drop_duplicates(col.ID).set_index(col.ID)
-        results = self.data.groupby(col.ID)[self.target].agg(['mean', 'count'])
+        rows = self.measured
+        stats = reps.summarise(rows[col.ID].to_numpy(), rows[self.target], rows[col.SD], rows[col.N])
         out = first[keep[1:]].copy()
-        out[self.target] = results['mean']
-        out['Results'] = results['count']
+        out[self.target] = stats['mean'].reindex(out.index)
+        out[col.SD] = stats['sd'].reindex(out.index)
+        out[col.N] = stats['n'].reindex(out.index).fillna(0).astype(np.int64)
         return out.reset_index()
 
     def best(self):
@@ -407,10 +462,29 @@ class Campaign:
         return other
 
     # ------------------------------------------------------------------ adding data
-    def add_data(self, frame, round_number=0, fill=None):
+    def _detail_column(self, frame, name, what):
+        """The column of ``frame`` called ``name`` for the standard deviation or the number of
+        replicates (``what``), or None. The standard names may be absent; another name must exist."""
+        if name is None:
+            return None
+        name = str(name).strip()                    # as ``_rename`` leaves the table's headers
+        if name not in frame.columns:
+            if name in col.RESULT_DETAILS:
+                return None
+            raise CampaignError('The data has no "{}" column for the {}.'.format(name, what))
+        if name == self.target:
+            raise CampaignError('"{}" holds the measured value, so it cannot also be the {}.'.format(name, what))
+        if name in self.names:
+            raise CampaignError('"{}" is a variable, so it cannot also be the {}.'.format(name, what))
+        return name
+
+    def add_data(self, frame, round_number=0, fill=None, sd=col.SD, replicates=col.N):
         """Add measurements: a table with a column per variable (named ``name`` or
-        ``name (unit)``) and the result column. Replicates of a recipe are separate rows.
-        Rows without a result are skipped. Returns the number of rows added.
+        ``name (unit)``) and the result column. Replicates of a recipe are separate rows, or
+        one row with their mean as the result, their standard deviation in the ``sd`` column
+        and their number in the ``replicates`` column (the columns called "Standard deviation"
+        and "Number of replicates" when the table has them; None for none). The two may be
+        empty in other rows. Rows without a result are skipped. Returns the number of rows added.
 
         ``round_number=0`` marks data that existed before the campaign (day 0). ``fill`` gives a
         value for variables the table has no column for.
@@ -418,8 +492,15 @@ class Campaign:
         frame = self._rename(frame).reset_index(drop=True)
         if self.target not in frame.columns:
             raise CampaignError('The data has no "{}" column.'.format(self.target))
+        sd = self._detail_column(frame, sd, 'standard deviation')
+        count = self._detail_column(frame, replicates, 'number of replicates')
+        if sd is not None and sd == count:
+            raise CampaignError('The standard deviation and the number of replicates need two different columns.')
         where = ['Line {}'.format(i + 2) for i in range(len(frame))]      # line 1 is the header
         results = _numbers(list(frame[self.target]), self.target, where)
+        sds = _numbers(list(frame[sd]), sd, where) if sd else np.full(len(frame), np.nan)
+        counts = _numbers(list(frame[count]), count, where) if count else np.full(len(frame), np.nan)
+        _check_details(results, sds, counts, where)
         keep = np.flatnonzero(~np.isnan(results))
         if not len(keep):
             raise CampaignError('No row of the data has a value in the "{}" column.'.format(self.target))
@@ -431,7 +512,7 @@ class Campaign:
         values.update({col.ID: self._next_id() + codes, col.ROUND: np.full(len(keep), int(round_number)),
                        col.POINT: offset + codes + 1,
                        col.REPLICATE: pd.Series(codes).groupby(codes).cumcount().to_numpy() + 1,
-                       self.target: results[keep]})
+                       self.target: results[keep], col.SD: sds[keep], col.N: counts[keep]})
         for name in self.extra:
             if name in frame.columns:
                 values[name] = frame[name].to_numpy()[keep]
@@ -579,8 +660,8 @@ class Campaign:
         if len(measured) < 2:
             raise CampaignError('The model needs at least two measured results.')
         space = self.space()
-        X = space.features(space.encode(measured[self.names]))
-        y = measured[self.target].to_numpy(dtype=float)
+        rows, y = reps.expand(measured[self.target], measured[col.SD], measured[col.N])    # a mean of n: n values
+        X = space.features(space.encode(measured[self.names]))[rows]
         model = make_model(self.model, seed=self.seed, **self.model_options)
         model.fit(X, y)
         return Fitted(model, space, X, y)
@@ -625,6 +706,7 @@ class Campaign:
 
         ``seed`` defaults to the campaign's seed and the round number, so a round is
         reproducible. The campaign is not changed: register the batch with ``add_round``.
+        How far it is can be followed with ``metis.progress.listen``.
         """
         n_samples = int(n_samples)
         if n_samples < 1:
@@ -644,7 +726,8 @@ class Campaign:
         settings = {'round': round_number, 'n_samples': n_samples, 'seed': entropy}
         warnings = []
         if not guided:
-            recipes = space.decode(space.lhs(n_samples, rng, exclude, existing=known))
+            with progress.part(0.0, 1.0, 'Drawing the Latin hypercube'):
+                recipes = space.decode(space.lhs(n_samples, rng, exclude, existing=known))
             settings['method'] = 'latin hypercube'
             settings['spaced_around_recipes'] = int(len(known))
             proposal = Proposal(self, round_number, False, recipes, None, settings, warnings)
@@ -654,12 +737,23 @@ class Campaign:
             exploitation = self.default_exploitation() if exploitation is None else float(exploitation)
             if not 0.0 <= exploitation <= 1.0:
                 raise CampaignError('The exploitation ratio must be between 0 and 1.')
-            fitted = fitted or self.fit()
+            if fitted is None:
+                with progress.part(0.0, 0.0, 'Fitting {} to {:,} measurements'.format(MODELS[self.model].label,
+                                                                                     self.measurements)):
+                    fitted = self.fit()
             pool_size = int(pool_size or default_pool_size(self.model))
             pool = space.sample(pool_size, rng, exclude)
             if not len(pool):
                 raise CampaignError('Every recipe of this design has been measured: widen a range or add a step.')
-            prediction = fitted.model.predict(space.features(pool))
+            n_train, n_starts = len(fitted.y), int(climb_starts or n_samples)
+            costs = [n_train + len(pool), (n_samples - 1) * (n_train + len(pool)) if fantasy else 0,
+                     n_train + n_samples]       # scoring, choosing and predicting: rows the model reads
+            if hill_climb:
+                costs.append(sum(_climb_costs(space, pool, n_train, n_samples, n_starts, int(climb_max_moves),
+                                              fantasy)))
+            parts = progress.shares(costs)
+            with progress.part(*parts[0], 'Scoring {:,} candidate recipes'.format(len(pool))):
+                prediction = fitted.model.predict(space.features(pool))
             radius, between = None, None
             if penalty is not None:
                 between = spacing(space.embedding(pool))
@@ -667,7 +761,8 @@ class Campaign:
             best_y = float(self.samples()[self.target].max())
             scored = _Scored(fitted, UCB(exploitation, 1.0 - exploitation), pool, prediction, exclude, best_y,
                              radius, bool(fantasy))
-            recipes = space.decode(pool[scored.pick(pool, prediction, n_samples)])
+            with progress.part(*parts[1], 'Fantasy batch' if fantasy else 'Choosing the batch'):
+                recipes = space.decode(pool[scored.pick(pool, prediction, n_samples)])
             describe = getattr(fitted.model, 'describe', dict)()
             settings.update({'method': 'model', 'model': self.model, 'model_description': describe,
                              'exploitation': exploitation, 'exploration': 1.0 - exploitation,
@@ -675,10 +770,12 @@ class Campaign:
                              'penalty': None if penalty is None else float(penalty), 'penalty_radius': radius,
                              'candidate_spacing': between, 'fantasy': bool(fantasy), 'hill_climb': False,
                              'training_rows': int(len(fitted.y)), 'best_measured': best_y})
-            proposal = Proposal(self, round_number, True, recipes, self.predict(recipes, fitted), settings, warnings,
-                                _scored=scored)
+            with progress.part(*parts[2], 'Predicting the {} chosen recipes'.format(len(recipes))):
+                chosen = self.predict(recipes, fitted)
+            proposal = Proposal(self, round_number, True, recipes, chosen, settings, warnings, _scored=scored)
             if hill_climb:
-                proposal = proposal.climb(climb_starts, climb_max_moves)
+                with progress.part(*parts[3]):
+                    proposal = proposal.climb(n_starts, climb_max_moves)
         if len(proposal.recipes) < n_samples:
             proposal.warnings.append('Only {} new recipe(s) could be drawn from this design, fewer than the {} asked '
                                      'for.'.format(len(proposal.recipes), n_samples))
@@ -714,13 +811,16 @@ class Campaign:
                                    max_rows=max_rows, seed=seed)
 
     def interactions(self, fitted=None, variables=None, n_pairs=30, seed=0):
-        """How strongly pairs of variables interact in the model (``analysis.interactions``).
-        ``variables`` limits the pairs to these names (the cost grows with their square)."""
+        """How strongly pairs of variables interact in the model (``analysis.interactions``):
+        every pair of the variables, or of ``variables`` (names) only; the cost grows with the
+        square of their number (``analysis.interaction_rows``). ``n_pairs`` pairs of distinct
+        measured recipes are compared (a recipe measured several times counts once)."""
         fitted = fitted or self.fit()
         groups = fitted.space.feature_groups
         if variables is not None:
             groups = [g for g in groups if g[0] in set(variables)]
-        return analysis.interactions(fitted.model, fitted.X, groups, n_pairs=n_pairs, seed=seed)
+        recipes = np.unique(fitted.X, axis=0)
+        return analysis.interactions(fitted.model, recipes, groups, n_pairs=n_pairs, seed=seed)
 
     # ------------------------------------------------------------------ liquid handling
     def pipetting(self, round_number=None):
@@ -750,7 +850,11 @@ class Campaign:
                 round_text, workbook.EXPERIMENTS, self.target),
             '2. Type each measured value into the "{}" column. Every row is one measurement: replicates of a recipe '
             'share its Sample ID and have their own rows.'.format(self.target),
-            '3. Every row needs a value. If a measurement failed, delete its whole row.',
+            '   Or summarise a sample\'s replicates in one of its rows: their mean in the "{}" column, their standard '
+            'deviation in "{}" and how many they were in "{}". Leave its other rows empty or delete them. Leave both '
+            'columns empty in rows of a single measurement.'.format(self.target, col.SD, col.N),
+            '3. Every row needs a value, except the other rows of a summarised sample. If a measurement failed, '
+            'delete its whole row.',
             '4. If what you pipetted differs from the recipe, correct the concentrations in the row (in all '
             'replicates of that Sample ID). Do not change the Sample ID, Round, Data point or Replicate columns.',
             '5. Save the file as .xlsx and upload it in the app under "Continue a campaign" (or '
@@ -867,6 +971,20 @@ class Campaign:
         campaign._read_table(table, require_results)
         return campaign
 
+    def _without_summarised(self, table, numbers, where):
+        """The rows that are not covered by a summary: a sample whose replicates are summarised in
+        one of its rows (a result with its number of replicates) loses its rows without a result."""
+        if col.N not in table.columns:
+            return table, numbers, where
+        ids = _whole(list(table[col.ID]), col.ID, where)
+        results = _numbers(list(table[self.target]), self.target, where)
+        counts = _numbers(list(table[col.N]), col.N, where)
+        covered = np.isnan(results) & np.isin(ids, ids[~np.isnan(results) & ~np.isnan(counts)])
+        keep = np.flatnonzero(~covered)
+        if len(keep) == len(table):
+            return table, numbers, where
+        return table.iloc[keep].reset_index(drop=True), [numbers[i] for i in keep], [where[i] for i in keep]
+
     def _read_table(self, table, require_results):
         numbers = table.attrs.get('rows') or list(range(2, len(table) + 2))
         table = self._rename(table)
@@ -877,20 +995,26 @@ class Campaign:
         if not len(table):
             raise CampaignError('The "{}" sheet has no rows.'.format(workbook.EXPERIMENTS))
         where = ['Row {}'.format(n) for n in numbers]
+        table, numbers, where = self._without_summarised(table, numbers, where)
         values = {name: _whole(list(table[name]), name, where)
                   for name in (col.ID, col.ROUND, col.POINT, col.REPLICATE)}
         recipes = self._clean(table, where)
         values.update({name: recipes[name].to_numpy() for name in self.names})
         results = _numbers(list(table[self.target]), self.target, where)
+        sds, counts = (_numbers(list(table[name]), name, where) if name in table.columns else
+                       np.full(len(table), np.nan) for name in col.RESULT_DETAILS)
+        _check_details(results, sds, counts, where)
+        values[col.SD], values[col.N] = sds, counts
         empty = np.flatnonzero(np.isnan(results))
         if require_results and len(empty):
             listed = ', '.join('row {} (sample {}, replicate {})'.format(numbers[i], values[col.ID][i],
                                                                          values[col.REPLICATE][i])
                                for i in empty[:8])
             raise CampaignError(
-                '{} of the {} rows have no value in the "{}" column: {}{}. Fill in every result, or delete the rows '
-                'of measurements that failed, and upload the workbook again.'.format(
-                    len(empty), len(table), self.target, listed, ' and more' if len(empty) > 8 else ''))
+                '{} of the {} rows have no value in the "{}" column: {}{}. Fill in every result (or a sample\'s mean '
+                'with its "{}" and "{}" in one of its rows), or delete the rows of measurements that failed, and '
+                'upload the workbook again.'.format(len(empty), len(table), self.target, listed,
+                                                    ' and more' if len(empty) > 8 else '', col.SD, col.N))
         values[self.target] = results
         for name in col.prediction_columns(self.target):
             if name in table.columns:
@@ -900,7 +1024,8 @@ class Campaign:
             values[col.PLATE] = [None if math.isnan(p) else int(p) for p in plates]
         if col.WELL in table.columns:
             values[col.WELL] = [clean_category(v) or None for v in table[col.WELL]]
-        known = set(required) | set(col.prediction_columns(self.target)) | {col.PLATE, col.WELL}
+        known = set(required) | set(col.prediction_columns(self.target)) | {col.PLATE, col.WELL} | \
+            set(col.RESULT_DETAILS)
         self.extra = [name for name in table.columns if name not in known]
         for name in self.extra:
             values[name] = list(table[name])

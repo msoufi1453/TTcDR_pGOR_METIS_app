@@ -5,6 +5,8 @@ is open when the tabs move down or up the page. Waits and messages therefore hav
 slot (``st.empty``) or sit inside a tab. Widget keys differ from the set-up screen's,
 because right after "Generate" both screens are drawn in the same run.
 """
+from contextlib import nullcontext
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -14,7 +16,7 @@ from metis.campaign import columns as col
 from metis.campaign.pipetting import safe_filename
 from metis.idot import IdotError
 
-from . import insight, state, texts
+from . import insight, progress_bar, state, texts
 
 XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
@@ -55,23 +57,30 @@ def apply_edit(rnd, variant, proposal, edited):
     kept = snapped.index.to_numpy()
     kept = kept[_changed_rows(table.loc[kept, names].reset_index(drop=True), snapped.reset_index(drop=True), names)] \
         if len(kept) else kept
-    if len(kept):
-        table = table.copy()
-        for name in names:
-            table.loc[kept, name] = snapped.loc[kept, name].to_numpy()
+    if not len(kept):
+        _keep(rnd, variant, None, 0, notes or ['The value was already the nearest one that can be used, so nothing '
+                                               'changed.'])
+        return True
+    table = table.copy()
+    for name in names:
+        table.loc[kept, name] = snapped.loc[kept, name].to_numpy()
+    with progress_bar.shown(st.empty(), 'Updating the prediction...') if proposal.guided else nullcontext():
         if proposal.guided:
-            with st.spinner('Updating the prediction...'):
-                prediction = proposal.predict(snapped.loc[kept])
+            prediction = proposal.predict(snapped.loc[kept])
             for column, key in zip(col.prediction_columns(campaign.target), ('mean', 'low', 'high')):
                 table.loc[kept, column] = prediction[key].to_numpy()
+        _keep(rnd, variant, table, len(kept), notes)        # inside: a click meanwhile does not lose the edit
+    return True
+
+
+def _keep(rnd, variant, table, edits, notes):
+    """Take over an edited table (None when nothing changed) and the messages, and redraw the editor."""
+    if table is not None:
         rnd['tables'][variant] = table
-        rnd['edits'][variant] += len(kept)
+        rnd['edits'][variant] += edits
         rnd['staged'].pop(variant, None)
-    elif not notes:
-        notes.append('The value was already the nearest one that can be used, so nothing changed.')
     st.session_state.notice = ' '.join(notes) or None
     rnd['version'] += 1
-    return True
 
 
 def stage(rnd, variant, proposal):
@@ -132,13 +141,13 @@ def _choose_proposal(rnd):
     if rnd['climbed'] is None:
         moves = int(ss.f_climb_moves)
         try:
-            with slot, st.spinner('Hill-climbing from the {} best candidates (up to {} moves each)...'.format(
+            with progress_bar.shown(slot, 'Hill-climbing from the {} best candidates (up to {} moves each)...'.format(
                     len(plain.recipes), moves)):
-                rnd['climbed'] = plain.climb(max_steps=moves)
+                climbed = plain.climb(max_steps=moves)
+                rnd['climbed'], rnd['tables']['climbed'] = climbed, climbed.table      # kept even after a click
         except Exception as error:      # the model's own failures are shown, not thrown
             slot.error('Hill-climbing failed: {}: {}'.format(type(error).__name__, error))
             return 'plain', plain
-        rnd['tables']['climbed'] = rnd['climbed'].table
     climbed = rnd['climbed']
     slot.caption('{} of the {} recipes were found by climbing ({} climbs; moves per climb: {}). On the PCA map, '
                  'dotted trails show where they started. Switch off to go back to the recipes chosen without '
@@ -301,7 +310,7 @@ def render():
                         round_number=plain.round, fitted=proposal.fitted, key='round')
     if has_results:
         with tabs['Progress']:
-            insight.progress_tab(campaign)
+            insight.progress_tab(campaign, key='round')
         with tabs['Importance']:
             insight.importance_tab(campaign, proposal.fitted, key='round')
         with tabs['Interactions']:

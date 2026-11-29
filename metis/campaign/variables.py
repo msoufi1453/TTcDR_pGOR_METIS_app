@@ -251,6 +251,10 @@ def check_variables(variables, target, max_variables=None):
     target = ' '.join(str(target or '').split())
     if not target:
         raise VariableError('Name the value you measure (the result to maximise).')
+    if target.lower() in {name.lower() for name in columns.BOOKKEEPING + columns.RESULT_DETAILS +
+                          (columns.LOW, columns.HIGH)}:
+        raise VariableError('"{}" is the name of another column of the data table; give the measured value another '
+                            'name.'.format(target))
     taken, labels = {}, {}
     for variable in variables:
         key = variable.name.lower()

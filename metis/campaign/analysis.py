@@ -2,12 +2,17 @@
 
 Importance and interactions question the fitted model on the measured recipes, so they
 describe what the model has learned from the data so far; they are not proof of cause.
-Each needs one model call, whatever the number of variables.
+Each needs one model call, whatever the number of variables (interactions of very many
+variables are scored in several calls, to bound the memory).
 """
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+
+from ..progress import part as progress_part      # (analysis.progress below is something else)
+
+CHUNK_CELLS = 20_000_000        # most numbers (recipes x model inputs) one interactions model call scores
 
 
 @dataclass
@@ -96,7 +101,14 @@ def importance(model, X, y, groups, repeats=3, max_rows=150, seed=0):
     return out
 
 
-def interactions(model, X, groups, n_pairs=30, seed=0):
+def interaction_rows(n_variables, n_pairs):
+    """Recipes ``interactions`` scores: each pair of measured recipes as it is, with one variable
+    swapped (per variable) and with two swapped (per pair of variables)."""
+    g = int(n_variables)
+    return int(n_pairs) * (1 + g + g * (g - 1) // 2)
+
+
+def interactions(model, X, groups, n_pairs=30, seed=0, chunk_cells=CHUNK_CELLS):
     """How strongly pairs of variables interact in the fitted model.
 
     Take two measured recipes ``a`` and ``b``. Give ``a`` variable ``i`` from ``b``, variable
@@ -106,7 +118,9 @@ def interactions(model, X, groups, n_pairs=30, seed=0):
     that differ in both variables. It is in the units of the result, and exactly 0 for a
     model in which the two variables simply add up.
 
-    Returns one row per pair of variables, strongest first.
+    Every pair of the given variables is compared (``interaction_rows`` recipes to score).
+    They are scored in one model call, or in calls of at most ``chunk_cells`` numbers when
+    there are very many. Returns one row per pair of variables, strongest first.
     """
     X = np.asarray(X, dtype=float)
     columns = ['Variable A', 'Variable B', 'Interaction', 'Pairs compared']
@@ -119,17 +133,24 @@ def interactions(model, X, groups, n_pairs=30, seed=0):
     base, other = X[a], X[b]
     differs = np.array([np.any(base[:, cols] != other[:, cols], axis=1) for _, cols in groups])
     pairs = [(i, j) for i in range(g) for j in range(i + 1, g)]
-    blocks = [base]
-    for _, cols in groups:
-        single = base.copy()
-        single[:, cols] = other[:, cols]
-        blocks.append(single)
-    for i, j in pairs:
-        both = base.copy()
-        both[:, groups[i][1]] = other[:, groups[i][1]]
-        both[:, groups[j][1]] = other[:, groups[j][1]]
-        blocks.append(both)
-    f = np.asarray(model.predict(np.vstack(blocks)).mean, dtype=float).reshape(len(blocks), n_pairs)
+
+    def block(k):
+        """The recipes of block ``k``: as they are (0), one variable swapped (1..g), two swapped."""
+        rows = base.copy()
+        swapped = [] if k == 0 else [k - 1] if k <= g else list(pairs[k - 1 - g])
+        for i in swapped:
+            rows[:, groups[i][1]] = other[:, groups[i][1]]
+        return rows
+
+    total = 1 + g + len(pairs)
+    per_call = max(1, int(chunk_cells) // max(n_pairs * X.shape[1], 1))            # blocks per model call
+    means = []
+    for start in range(0, total, per_call):
+        stop = min(total, start + per_call)
+        with progress_part(start / total, stop / total):
+            batch = np.vstack([block(k) for k in range(start, stop)])
+            means.append(np.asarray(model.predict(batch).mean, dtype=float))
+    f = np.concatenate(means).reshape(total, n_pairs)
     rows = []
     for p, (i, j) in enumerate(pairs):
         informative = differs[i] & differs[j]
@@ -138,6 +159,19 @@ def interactions(model, X, groups, n_pairs=30, seed=0):
         rows.append((groups[i][0], groups[j][0], strength, int(informative.sum())))
     out = pd.DataFrame(rows, columns=columns)
     return out.sort_values('Interaction', ascending=False, kind='stable').reset_index(drop=True)
+
+
+def interaction_matrix(table, names=None, column='Interaction'):
+    """The ``interactions`` table as a square, symmetric matrix: a row and a column per variable
+    (``names`` gives their order, by default as they first appear), each pair's ``column``
+    ('Interaction' or 'Pairs compared') in both of its cells, and an empty diagonal."""
+    if names is None:
+        names = list(dict.fromkeys(list(table['Variable A']) + list(table['Variable B'])))
+    matrix = pd.DataFrame(np.nan, index=list(names), columns=list(names))
+    for a, b, value in zip(table['Variable A'], table['Variable B'], table[column]):
+        if a in matrix.index and b in matrix.index:
+            matrix.loc[a, b] = matrix.loc[b, a] = float(value)
+    return matrix
 
 
 def progress(samples, round_column, target):

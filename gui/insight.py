@@ -2,19 +2,24 @@
 
 They are shown on the set-up screen (the data so far) and on the round screen (with the
 proposed recipes on the map). Importance and interactions need the fitted model, so they
-are computed on request and kept until the data or the design changes.
+are computed on request, with a progress bar, and kept until the data or the design changes.
 """
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from metis.campaign import has_gpu
+from metis import progress
+from metis.campaign import analysis, has_gpu
 from metis.campaign import columns as col
+from metis.campaign import replicates as reps
+from metis.campaign.pipetting import safe_filename
 
-from . import charts, texts
+from . import charts, progress_bar, texts
 
 CPU_ROWS_PER_SECOND, GPU_ROWS_PER_SECOND = 25.0, 2000.0      # TabPFN-3.5, 8 estimators (docs/APP.md)
-MAX_INTERACTION_VARIABLES = 12
+TOP_VARIABLES = 12                  # the suggested number of variables for "only the most important"
+MAX_INTERACTION_ROWS = 2_000_000    # recipes the interactions may score (about 1 h with a GPU, a day without)
+MAX_MATRIX_VARIABLES = 60           # the interaction matrix is drawn for up to this many variables
 
 
 ROW_HEIGHT = 35         # of Streamlit's tables, to size them to their rows
@@ -79,8 +84,8 @@ def map_points(campaign, pca, proposed=None, before=None, round_number=None):
         frame['label'] = ['{} · Data point {} (sample {})'.format(round_name(r), p, i) for r, p, i in
                           zip(samples[col.ROUND], samples[col.POINT], samples[col.ID])]
         frame['result'] = samples[target].to_numpy(dtype=float)
-        frame['measured'] = ['{}{}'.format(charts.number(v), ' (mean of {})'.format(n) if n > 1 else '')
-                             for v, n in zip(samples[target], samples['Results'])]
+        frame['measured'] = [charts.measured(v, s, n) for v, s, n in zip(samples[target], samples[col.SD],
+                                                                         samples[col.N])]
         frame['predicted'] = [_interval(m, a, b) for m, a, b in zip(samples[predicted], samples[low], samples[high])]
         frames.append(frame)
     for table, group, prefix in ((proposed, charts.PROPOSED, 'P'), (before, charts.BEFORE, 'B')):
@@ -126,15 +131,18 @@ def _details(campaign, points, uid, fitted):
     rows = [('Recipe', row['label']), ('Measured ' + target, row['measured'])]
     if row['group'] == charts.MEASURED:
         rows.append(('Predicted before it was measured (80% interval)', row['predicted']))
-        values = campaign.data.loc[campaign.data[col.ID] == int(uid[1:]), target].dropna()
-        if len(values) > 1:
-            rows.append(('Each replicate', ', '.join(charts.number(v) for v in values)))
+        data = campaign.data
+        results = data.loc[(data[col.ID] == int(uid[1:])) & data[target].notna()]
+        if len(results) > 1:            # a row per replicate, or rows of which some hold a mean
+            single = bool((reps.counts(results[col.N]) == 1).all())
+            rows.append(('Each replicate' if single else 'Each row of results', ', '.join(
+                charts.measured(v, s, n) for v, s, n in zip(results[target], results[col.SD], results[col.N]))))
         if fitted is not None:
             cache = _cache(campaign).setdefault('point_predictions', {})
             if uid not in cache:
-                with st.spinner('Asking the model about this recipe...'):
+                with progress_bar.shown(st.empty(), 'Asking the model about this recipe...'):
                     now = campaign.predict(pd.DataFrame([row[campaign.names]]), fitted).iloc[0]
-                cache[uid] = _interval(now['mean'], now['low'], now['high'])
+                    cache[uid] = _interval(now['mean'], now['low'], now['high'])
             rows.append(("The model's prediction now (80% interval)", cache[uid]))
     else:
         rows.append(('Predicted {} (80% interval)'.format(target), row['predicted']))
@@ -174,16 +182,40 @@ def pca_tab(campaign, proposed=None, before=None, moves=None, round_number=None,
         st.dataframe(listing, hide_index=True, use_container_width=True)
 
 
-def progress_tab(campaign):
-    """The Progress tab: every measured recipe by round, the best so far, and the table."""
+def results_table(campaign):
+    """One row per measured recipe: round, data point, Sample ID, the variables (with units), the
+    mean result, its standard deviation and the number of replicates."""
+    samples = campaign.samples().dropna(subset=[campaign.target])
+    table = samples[[col.ROUND, col.POINT, col.ID] + campaign.names + [campaign.target, col.SD, col.N]]
+    return table.rename(columns={v.name: v.label for v in campaign.variables}).reset_index(drop=True)
+
+
+def progress_tab(campaign, key='setup'):
+    """The Progress tab: every measured recipe by round, the best so far, the table per round and
+    the results per recipe (mean, standard deviation, number of replicates)."""
     table = campaign.progress()
+    samples = campaign.samples().dropna(subset=[campaign.target])
     if len(table) < 2:
         st.info('Progress over the rounds is shown once two rounds have results.')
+    else:
+        spread = ' The bars span one standard deviation either side.' if samples[col.SD].notna().any() else ''
+        st.caption('Every measured recipe by round (the mean of its replicates), and the best result so far.' + spread)
+        st.altair_chart(charts.progress(samples, campaign.target, col.ROUND, col.ID, sd_column=col.SD,
+                                        n_column=col.N), use_container_width=True)
+        st.dataframe(table, hide_index=True, use_container_width=True)
+    if not len(samples):
         return
-    samples = campaign.samples().dropna(subset=[campaign.target])
-    st.caption('Every measured recipe by round (replicates averaged), and the best result so far.')
-    st.altair_chart(charts.progress(samples, campaign.target, col.ROUND, col.ID), use_container_width=True)
-    st.dataframe(table, hide_index=True, use_container_width=True)
+    with st.expander('Results per recipe: mean, standard deviation and number of replicates'):
+        st.caption('Replicates in rows of their own and rows that hold a mean are pooled. The standard deviation is '
+                   'the sample standard deviation (n - 1), empty below two replicates.')
+        per_recipe = results_table(campaign)
+        st.dataframe(per_recipe, hide_index=True, use_container_width=True,
+                     column_config={col.SD: st.column_config.NumberColumn(format='%.4g'),
+                                    campaign.target: st.column_config.NumberColumn(format='%.4g')})
+        st.download_button('Download the results per recipe (.csv)',
+                           per_recipe.to_csv(index=False).encode('utf-8-sig'),
+                           file_name='{}_results_per_recipe.csv'.format(safe_filename(campaign.name)),
+                           mime='text/csv', key='d_results_' + key)
 
 
 def _settings():
@@ -192,12 +224,28 @@ def _settings():
         {'repeats': 2, 'max_rows': 100, 'n_pairs': 15}
 
 
+def _fit(campaign, fitted):
+    """``fitted_model``, announced to the progress bar."""
+    with progress.part(0.0, 0.0, 'Fitting the model to {:,} measurements'.format(campaign.measurements)):
+        return fitted_model(campaign, fitted)
+
+
+def _importance_rows(campaign):
+    """Recipes the importance ranking scores: the measurements used, once as they are and once per
+    variable and repeat with that variable shuffled."""
+    setting = _settings()
+    return min(campaign.measurements, setting['max_rows']) * (1 + len(campaign.variables) * setting['repeats'])
+
+
 def _compute_importance(campaign, fitted):
     cache = _cache(campaign)
     if 'importance' not in cache:
         setting = _settings()
-        model = fitted_model(campaign, fitted)
-        cache['importance'] = campaign.importance(model, repeats=setting['repeats'], max_rows=setting['max_rows'])
+        model = _fit(campaign, fitted)
+        with progress.part(0.0, 1.0, 'Shuffling each variable: {:,} recipes to score'.format(
+                _importance_rows(campaign))):
+            cache['importance'] = campaign.importance(model, repeats=setting['repeats'],
+                                                      max_rows=setting['max_rows'])
     return cache['importance']
 
 
@@ -207,8 +255,7 @@ def importance_tab(campaign, fitted=None, key='setup'):
     if len(campaign.measured) < 2:
         st.info('Importance needs at least two measured results.')
         return
-    cache, setting = _cache(campaign), _settings()
-    rows = min(len(campaign.measured), setting['max_rows']) * (1 + len(campaign.variables) * setting['repeats'])
+    cache, rows = _cache(campaign), _importance_rows(campaign)
     if 'importance' not in cache:
         slot = st.empty()
         if not slot.button('Compute the importance ranking', key='b_importance_' + key):
@@ -216,7 +263,7 @@ def importance_tab(campaign, fitted=None, key='setup'):
             return
         slot.empty()
         try:
-            with st.spinner('Fitting the model and shuffling each variable ({})...'.format(duration(rows))):
+            with progress_bar.shown(slot, 'Fitting the model...'):        # the ranking is cached inside
                 _compute_importance(campaign, fitted)
         except Exception as error:      # shown to the user: a model that cannot run must not crash the page
             st.error('The model could not run: {}: {}'.format(type(error).__name__, error))
@@ -226,44 +273,112 @@ def importance_tab(campaign, fitted=None, key='setup'):
     st.caption('R² of the model on the measured recipes it was fitted to: {:.2f}.'.format(ranking.attrs.get('r2', np.nan)))
 
 
-def interactions_tab(campaign, fitted=None, key='setup'):
-    """The Interactions tab: computed on a button press (cached), then drawn as a ranking.
+def _interaction_choice(varying, key):
+    """The controls of the Interactions tab. Returns ``(scope, n_variables, n_pairs)``: 'all' (every
+    pair of the varying variables) or 'top' (the pairs of the ``n_variables`` most important ones),
+    and how many recipe pairs each interaction is averaged over. Their keys belong to the screen
+    (``key``), and are given their starting values here, not by the widgets, so that a value
+    out of range after the design changed can be corrected."""
+    ss = st.session_state
+    keys = {name: 'i_{}_{}'.format(name, key) for name in ('scope', 'top', 'pairs')}
+    largest = max(len(varying) - 1, 2)
+    starting = {'scope': 'all', 'top': min(TOP_VARIABLES, largest), 'pairs': _settings()['n_pairs']}
+    for name, value in starting.items():
+        if ss.get(keys[name]) is None:
+            ss[keys[name]] = value
+    ss[keys['top']] = min(max(int(ss[keys['top']]), 2), largest)
+    every = len(varying) * (len(varying) - 1) // 2
+    left, middle, right = st.columns([3, 1.1, 1.5])
+    scope, n_variables = 'all', len(varying)
+    if len(varying) > 2:
+        scope = left.radio('Pairs of variables to compare', ['all', 'top'], key=keys['scope'], horizontal=True,
+                           format_func=lambda s: ('All {} variables: {:,} pairs'.format(len(varying), every) if s == 'all'
+                                                  else 'Only the most important variables'),
+                           help=texts.INTERACTION_SCOPE_HELP)
+        if scope == 'top':
+            n_variables = int(middle.number_input('How many', min_value=2, max_value=largest, step=1,
+                                                  key=keys['top'], help=texts.INTERACTION_TOP_HELP))
+    else:
+        left.markdown('**Pairs of variables to compare:** the one pair of the two variables that vary.')
+    n_pairs = int(right.number_input('Recipe pairs per interaction', min_value=5, max_value=500, step=5,
+                                     key=keys['pairs'], help=texts.INTERACTION_PAIRS_HELP))
+    return scope, n_variables, n_pairs
 
-            With more than 12 varying variables only the 12 most important are paired, so the
-            importance ranking is computed first.
-    """
+
+def interactions_tab(campaign, fitted=None, key='setup'):
+    """The Interactions tab: the user chooses the pairs (all, or those of the most important
+    variables) and how many recipe pairs each estimate averages over; computed on a button
+    press and kept per choice; drawn as a ranking, a matrix and a table, with CSV downloads.
+    For "the most important" the importance ranking is computed first."""
     st.caption(texts.INTERACTIONS.format(target=campaign.target))
-    varying = [v for v in campaign.variables if v.varies]
+    varying = [v.name for v in campaign.variables if v.varies]
     if len(campaign.measured) < 2 or len(varying) < 2:
         st.info('Interactions need at least two measured results and two variables that vary.')
         return
-    cache, setting = _cache(campaign), _settings()
-    g = min(len(varying), MAX_INTERACTION_VARIABLES)
-    rows = setting['n_pairs'] * (1 + g + g * (g - 1) // 2)
-    if 'interactions' not in cache:
+    cache = _cache(campaign)
+    scope, g, n_pairs = _interaction_choice(varying, key)
+    rows = analysis.interaction_rows(g, n_pairs)
+    store = cache.setdefault('interactions', {})
+    choice = (scope, g, n_pairs)
+    if choice not in store:
         slot = st.empty()
-        if not slot.button('Compute the interaction ranking', key='b_interactions_' + key):
-            note = 'One model call for {:,} recipes: {} on this computer.'.format(rows, duration(rows))
-            if len(varying) > MAX_INTERACTION_VARIABLES:
-                note += ' Limited to the {} most important variables, so the importance ranking is computed ' \
-                        'first.'.format(MAX_INTERACTION_VARIABLES)
+        too_many = rows > MAX_INTERACTION_ROWS
+        if too_many:
+            st.warning('{:,} recipes to score is more than the {:,} this app allows (hours of work). Compare only '
+                       'the most important variables, or fewer recipe pairs.'.format(rows, MAX_INTERACTION_ROWS))
+        if not slot.button('Compute the interactions', key='b_interactions_' + key, disabled=too_many):
+            note = 'One model call for {:,} recipes ({:,} pairs of variables x {} recipe pairs, each as it is, with ' \
+                   'one and with two variables swapped): {} on this computer.'.format(
+                       rows, g * (g - 1) // 2, n_pairs, duration(rows))
+            if scope == 'top' and 'importance' not in cache:
+                note += ' The importance ranking is computed first.'
             st.caption(note)
             return
         slot.empty()
         try:
-            with st.spinner('Comparing pairs of variables ({})...'.format(duration(rows))):
-                names = [v.name for v in varying]
-                if len(names) > MAX_INTERACTION_VARIABLES:
-                    ranked = _compute_importance(campaign, fitted)
-                    names = [n for n in ranked.index if n in set(names)][:MAX_INTERACTION_VARIABLES]
-                cache['interactions'] = campaign.interactions(fitted_model(campaign, fitted), variables=names,
-                                                              n_pairs=setting['n_pairs'])
+            with progress_bar.shown(slot, 'Fitting the model...'):        # the result is kept inside
+                ranking = scope == 'top' and 'importance' not in cache
+                first, second = progress.shares([_importance_rows(campaign) if ranking else 0, rows])
+                names = varying
+                if scope == 'top':
+                    with progress.part(*first, 'Ranking the variables first'):
+                        ranked = _compute_importance(campaign, fitted)
+                    names = [n for n in ranked.index if n in set(varying)][:g]
+                model = _fit(campaign, fitted)
+                with progress.part(*second, 'Comparing {:,} pairs of variables: {:,} recipes to score'.format(
+                        g * (g - 1) // 2, rows)):
+                    table = campaign.interactions(model, variables=names, n_pairs=n_pairs)
+                store[choice] = {'table': table, 'names': names}
         except Exception as error:      # as above
             st.error('The model could not run: {}: {}'.format(type(error).__name__, error))
             return
-    table = cache['interactions']
+    _show_interactions(campaign, store[choice], key)
+
+
+def _show_interactions(campaign, result, key):
+    """The strongest pairs as a ranking, every pair as a matrix (up to 60 variables) and as a table."""
+    table, names = result['table'], result['names']
+    title = 'Interaction (in units of {})'.format(campaign.target)
     pairs = pd.Series(table['Interaction'].to_numpy(), index=[
         '{} × {}'.format(a, b) for a, b in zip(table['Variable A'], table['Variable B'])])
-    st.altair_chart(charts.ranking(pairs, 'Interaction (in units of {})'.format(campaign.target), top=15),
-                    use_container_width=True)
-    st.dataframe(table, hide_index=True, use_container_width=True)
+    st.markdown('**The strongest pairs**')
+    st.altair_chart(charts.ranking(pairs, title, top=15), use_container_width=True)
+    square = analysis.interaction_matrix(table, names)
+    if len(names) <= MAX_MATRIX_VARIABLES:
+        st.markdown('**Every pair**')
+        st.caption('Darker = stronger interaction. Hover a cell for its value and the number of recipe pairs it '
+                   'comes from.' + (' Variables in order of importance.' if names != [
+                       v.name for v in campaign.variables if v.varies] else ''))
+        st.altair_chart(charts.matrix(square, title, analysis.interaction_matrix(table, names, 'Pairs compared')))
+    else:
+        st.caption('The matrix is drawn for up to {} variables; the table and the downloads have every '
+                   'pair.'.format(MAX_MATRIX_VARIABLES))
+    st.dataframe(table, hide_index=True, use_container_width=True,
+                 column_config={'Interaction': st.column_config.NumberColumn(format='%.4g')})
+    stem = safe_filename(campaign.name)
+    left, right = st.columns(2)
+    left.download_button('Download the pairs (.csv)', table.to_csv(index=False).encode('utf-8-sig'),
+                         file_name='{}_interactions.csv'.format(stem), mime='text/csv', key='d_pairs_' + key)
+    right.download_button('Download the matrix (.csv)', square.to_csv().encode('utf-8-sig'),
+                          file_name='{}_interaction_matrix.csv'.format(stem), mime='text/csv',
+                          key='d_matrix_' + key)

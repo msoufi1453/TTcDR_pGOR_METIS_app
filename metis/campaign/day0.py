@@ -1,7 +1,9 @@
 """Day 0 data: measurements that exist before a campaign starts.
 
 A table with one column per variable and one for the measured value. Every measurement
-is a row; replicates of a recipe are rows with the same recipe and their own value.
+is a row; replicates of a recipe are rows with the same recipe and their own value. Or a
+row holds the mean of a recipe's replicates, with their standard deviation and number in
+two more columns (``detail_columns`` finds them by name).
 
 The same file format, without the measured value and with one row, gives the
 concentrations inside the part of each sample the dispenser does not add
@@ -16,6 +18,7 @@ import re
 import numpy as np
 import pandas as pd
 
+from . import columns as col
 from .campaign import as_number
 from .liquid import is_pipetted
 from .space import clean_category
@@ -23,6 +26,8 @@ from .variables import MAX_LEVELS, Categorical, Continuous, Discrete, VariableEr
 
 MAX_DISCRETE = 10           # a numeric column with at most this many distinct values is read as discrete
 _HEADER = re.compile(r'^(?P<name>.*\S)\s*\((?P<unit>[^()]*)\)$')
+SD_NAMES = ('standard deviation', 'sd', 'std', 'stdev', 'std dev', 'st dev', 'stddev')      # alone, or after or
+N_NAMES = ('number of replicates', 'replicates', 'no of replicates', 'n replicates')         # before the result's name
 
 
 def read_table(source, name=None):
@@ -74,18 +79,48 @@ def numeric_columns(frame):
     return [c for c in frame.columns if _column_numbers(frame[c])]
 
 
-def infer_variables(frame, target):
+def _words(header):
+    """A header as lower-case words, without its unit: ``'Std. Dev. (a.u.)'`` -> ``'std dev'``."""
+    return ' '.join(re.sub(r'[^0-9a-z]+', ' ', split_header(header)[0].lower()).split())
+
+
+def _named(header, names):
+    """True when the header is one of ``names``, or one of them before or after other words
+    (the result's name: "sfGFP SD", "SD sfGFP")."""
+    words = _words(header)
+    return any(words == name or words.endswith(' ' + name) or words.startswith(name + ' ') for name in names)
+
+
+def detail_columns(frame, target=None):
+    """``(sd, replicates)``: the columns that look like the standard deviation and the number of
+    replicates behind each result, or None. Known by their names ("Standard deviation", "SD",
+    "sfGFP SD", "Number of replicates", "Replicates", ...; not "Replicate" or "n", which are
+    often something else) and their numbers (0 or more; whole numbers of at least 1)."""
+    sd = replicates = None
+    for column in frame.columns:
+        numbers = _column_numbers(frame[column]) if column != target else None
+        if not numbers:
+            continue
+        if sd is None and _named(column, SD_NAMES) and min(numbers) >= 0:
+            sd = column
+        elif replicates is None and _named(column, N_NAMES) and all(x >= 1 and x == int(x) for x in numbers):
+            replicates = column
+    return sd, replicates
+
+
+def infer_variables(frame, target, ignore=()):
     """A first guess of the variables behind a day 0 table, for the user to adjust.
 
     Numeric columns with at most 10 distinct values become discrete (those values as
     steps), other numeric columns continuous (from their smallest to their largest value);
-    text columns become categorical. Returns ``(variables, skipped)``; ``skipped`` lists
-    columns that look like identifiers or notes (a different text in every row, or more
-    than 100 different texts) with the reason.
+    text columns become categorical. ``target`` and the columns in ``ignore`` (the standard
+    deviation and number of replicates, say) are not variables. Returns ``(variables,
+    skipped)``; ``skipped`` lists columns that look like identifiers or notes (a different
+    text in every row, or more than 100 different texts) with the reason.
     """
     variables, skipped = [], []
     for column in frame.columns:
-        if column == target:
+        if column == target or column in set(ignore):
             continue
         name, unit = split_header(column)
         numbers = _column_numbers(frame[column])
@@ -117,17 +152,19 @@ def _example(variable, k):
 
 
 def template(variables=(), target='Result'):
-    """A CSV showing what day 0 data looks like: a header and three example rows, the
-    first two a replicate pair (the same recipe measured twice). With no variables defined
+    """A CSV showing what day 0 data looks like: a header and three example rows. The first
+    two are a replicate pair (the same recipe measured twice, a row each); the third is the
+    mean of three replicates, with their standard deviation and number in the last two
+    columns, which stay empty in the rows of single measurements. With no variables defined
     yet, two made-up ones show the layout."""
     variables = list(variables) or [Continuous('Mg-glutamate', 0, 10, unit='mM'),
                                     Categorical('Promoter', ['T7', 'T3'])]
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator='\n')
-    writer.writerow([v.label for v in variables] + [target or 'Result'])
-    for k, result in ((0, 1.0), (0, 1.1), (1, 2.0)):
+    writer.writerow([v.label for v in variables] + [target or 'Result', col.SD, col.N])
+    for k, result, sd, n in ((0, 1.0, '', ''), (0, 1.1, '', ''), (1, 2.0, 0.15, 3)):
         writer.writerow(['{:g}'.format(x) if not isinstance(x, str) else x
-                         for x in (_example(v, k) for v in variables)] + [result])
+                         for x in (_example(v, k) for v in variables)] + [result, sd, n])
     return buffer.getvalue()
 
 

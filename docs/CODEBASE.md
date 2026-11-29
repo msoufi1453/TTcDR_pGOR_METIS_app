@@ -80,6 +80,7 @@ calls it.
 | `acquisition/selectors.py` | `TopK` (v1), `SequentialFantasy`, `SoftPenalty`, `LocalPenalization`, `GPBUCB`, `RandomSelector` | all take a `SelectionContext` and return a `Selection` |
 | `pools.py` | `RandomPool` (v1), `LocalPool` (half mutations of the 8 best) | the pool caps what any model can find (docs/PILOT_RESULTS.md) |
 | `hillclimb.py` | `climb()` | one model call per step for all climbers; caches every scored recipe |
+| `progress.py` | `listen(callback)`, `part(start, end, text)`, `update(fraction, text)`, `shares`, `TimeLeft` | how far a computation is, for progress bars; parts nest; a no-op without a listener (benchmark runs are unaffected) |
 | `schedules.py` | exploration schedules; `ExploitRampSchedule(slope)` is TabPFN's tuned one (slope 4.5) | round 2 = first model-guided round |
 | `initialization.py` | random, Sobol, maximin Latin hypercube, fill-around-imported-data | |
 | `design.py`, `io.py`, `echo.py`, `compat.py`, `optimize.bayesian_optimization` | the v1 notebook functions, unchanged in behaviour | `tests/test_regression_legacy.py` checks them byte for byte |
@@ -90,7 +91,10 @@ calls it.
   is far too narrow: its 80% intervals covered 30-41% of held-out values in the replay.
 - **`TabPFNSurrogate`:** fitting only stores the data and prediction does the work. The
   std comes from TabPFN's predictive distribution and includes measurement noise; its 80%
-  intervals covered 88-93% in the replay.
+  intervals covered 88-93% in the replay. While `metis.progress` listens it reports each
+  estimator; `one_estimator_per_pass` (set by the campaign's model registry, off for the
+  benchmark) gives each estimator its own forward pass on a CPU so those reports come
+  evenly (same speed there; predictions move by about 1e-6).
 - **`GPSurrogate`:** reports the latent std (noise removed).
 
 ## 5. `metis.campaign`: the app's engine
@@ -107,19 +111,23 @@ campaign.save('round1.xlsx')      # fill in results, then Campaign.load(...) and
 | `variables.py` | `Continuous`, `Discrete` (1-100 steps; one step = fixed component), `Categorical` (with optional pipetted volume); any of them can be held at one value in new recipes (`held_at`); validated on construction (`VariableError`) |
 | `liquid.py` | `LiquidHandling`: one droplet of stock `S` adds `S * d / (1000 * V)` to a `V` uL sample (`d` nL droplets, default 4); recipes fit the pipettable volume; concentrations inside the part not pipetted set each variable's starting value (`initial`); `check()` returns `Issue`s (errors block a round) |
 | `space.py` | `RecipeSpace`: one axis per variable (`_Interval`, `_DropletGrid`, `_Levels`, `_Categories`; `_Held` keeps a held variable at its value for new recipes while measured values keep theirs); `sample`, `lhs` (a Latin hypercube, spaced around `existing` recipes by the Morris-Mitchell score `spacing_score` and value swaps in `spread_out`), `snap`, `neighbors`, `features`, `embedding` |
-| `campaign.py` | `Campaign` (data table, rounds, propose, fit, predict, workbook I/O), `Proposal` (a round's recipes and predictions; `.climb()`), `Fitted` |
+| `campaign.py` | `Campaign` (data table, rounds, propose, fit, predict, workbook I/O), `Proposal` (a round's recipes and predictions; `.climb()`), `Fitted`; `propose` and `climb` report their parts to `metis.progress` |
+| `replicates.py` | a row as the mean of n replicates with their standard deviation: `summarise` pools a recipe's rows (as if every replicate had a row), `expand` turns a mean of n into n values with exactly its mean and standard deviation for the model |
 | `models.py` | the model registry: only `tabpfn35` (8 estimators, device auto; 10,000 candidates with a GPU, 1,000 without); `register_model` adds others |
 | `batch.py` | the batch modules: distance penalty (radius 1-3 x the candidates' typical spacing), fantasy, both together |
-| `analysis.py` | PCA map, importance (R2 drop when a variable is shuffled), pairwise interactions, progress |
+| `analysis.py` | PCA map, importance (R2 drop when a variable is shuffled), pairwise interactions (every pair of the given variables; scored in chunks of at most `CHUNK_CELLS` numbers; `interaction_matrix`), progress |
 | `workbook.py` | the Excel file: Experiments, Instructions, Metadata, State (JSON, read back on upload) |
 | `pipetting.py` | wells (96 per plate, `1A` = column 1 row A, filled by column), pipetting sheet (exact Decimal uL), iDOT protocol |
-| `day0.py` | reading data that predates the campaign, and guessing variables from it; the same file format for the concentrations in the part of each sample that is not pipetted; `typical_value` (the starting value of a held variable) |
+| `day0.py` | reading data that predates the campaign, and guessing variables from it (`detail_columns` finds the standard deviation and replicate columns by name); the same file format for the concentrations in the part of each sample that is not pipetted; `typical_value` (the starting value of a held variable) |
 | `tutorial.py` | the Borkowski example and its simulated lab (distance-weighted mean of the 5 nearest measured recipes) |
-| `columns.py` | column names (Sample ID, Round, Data point, Replicate, Plate, Well, prediction columns) |
+| `columns.py` | column names (Sample ID, Round, Data point, Replicate, Plate, Well, prediction columns, Standard deviation, Number of replicates) |
 
 **Rules worth knowing.**
 - **Rounds and rows.** Round 0 is day-0 data; generated rounds count from 1. Every
-  measurement is its own row, and replicates share a Sample ID.
+  measurement is its own row, and replicates share a Sample ID. A row can instead hold the
+  mean of several replicates (`Standard deviation`, `Number of replicates`); `samples()`
+  pools them, `fit()` expands them, and a workbook drops the empty rows of a sample entered
+  as a mean.
 - **Exploitation default.** 0.5 in the first model-guided round, then 1.0 (the schedule
   tuned on the replay data, amendment 4).
 - **Reproducible rounds.** Round `r` draws its random numbers from `[seed, r]`, so the same
@@ -140,7 +148,8 @@ campaign.save('round1.xlsx')      # fill in results, then Campaign.load(...) and
 | `home.py` | three buttons: new campaign, continue (upload workbook), tutorial |
 | `setup_page.py` + `form.py` | the set-up form (variables, liquid handling, strategy); with data, four analysis tabs next to it |
 | `round_page.py` | the proposed recipes (editable; edits are snapped and re-predicted), pipetting, map, downloads |
-| `insight.py` + `charts.py` | PCA map, progress, importance, interactions (Altair) |
+| `insight.py` + `charts.py` | PCA map, progress (with the results per recipe), importance, interactions (Altair) |
+| `progress_bar.py` | the progress bar of long computations (`metis.progress` reports, time left); holds back a rerun the user asks for until the work is done |
 | `state.py` | session state: form fields `f_*`, variable rows `row<n>_*`, the round in progress |
 | `texts.py` | the long texts and the tutorial's instructions |
 
@@ -155,6 +164,12 @@ campaign.save('round1.xlsx')      # fill in results, then Campaign.load(...) and
   climbing paths as dots.
 - **Tests and uploads.** Tests cannot drive uploads or the data editor: uploads go through
   `inbox_workbook` / `inbox_day0` / `inbox_reserved`, and edits through `round_page.apply_edit`.
+- **Progress bars and clicks.** Streamlit interrupts a running script at the next element it
+  draws once the user changes something; a progress bar draws often, so `progress_bar.shown`
+  holds the rerun back and raises it when its block ends. Store results inside the block. It
+  needs `runner.fastReruns = false` (`.streamlit/config.toml`): with Streamlit's default a
+  click stops the run and starts a new one at once, which then shows the old screen. A stop
+  (the Stop button) is not held back.
 
 ## 7. The benchmark (`metis_bench`)
 
@@ -199,7 +214,7 @@ campaign logic changes results.
 | `test_regression_legacy.py` | one seeded v1 round reproduces the original output byte for byte |
 | `test_notebook_compat.py` | every `utils` call in the notebooks still binds |
 | `test_frozen.py` | metrics and statistics unchanged |
-| `test_campaign_api.py`, `test_gui.py` | the campaign package and the app (fast stand-in model, `tests/helpers.py`) |
+| `test_campaign_api.py`, `test_replicates_and_progress.py`, `test_gui.py` | the campaign package (means with standard deviations, progress reports) and the app (fast stand-in model, `tests/helpers.py`) |
 | `test_space.py`, `test_interfaces.py`, `test_synthetic.py` | design space, plug-in interfaces, exact synthetic maxima |
 | `test_campaign.py`, `test_modules.py`, `test_replay.py`, `test_gpu_runs.py` | benchmark runner, TabPFN modules, replay, GPU pools |
 | `test_phase2_phase3.py`, `test_phase3_configs.py`, `test_amendment*.py`, `test_tabpfn_schedule.py`, `test_calibration.py`, `test_metrics_stats.py` | experiment files and amendments |
