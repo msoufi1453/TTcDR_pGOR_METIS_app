@@ -15,7 +15,7 @@ import time
 import streamlit as st
 import streamlit.components.v1 as components
 
-st.set_page_config(page_title='METIS', layout='wide')
+st.set_page_config(page_title='TTcDR pGOR METIS', layout='wide')
 _loading = st.empty()
 if 'page' not in st.session_state:          # the first run: the imports below take a few seconds
     _loading.info('Starting METIS: loading the scientific libraries. This takes a few seconds, once.')

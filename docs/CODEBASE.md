@@ -111,16 +111,17 @@ campaign.save('round1.xlsx')      # fill in results, then Campaign.load(...) and
 | `variables.py` | `Continuous`, `Discrete` (1-100 steps; one step = fixed component), `Categorical` (with optional pipetted volume); any of them can be held at one value in new recipes (`held_at`); validated on construction (`VariableError`) |
 | `liquid.py` | `LiquidHandling`: one droplet of stock `S` adds `S * d / (1000 * V)` to a `V` uL sample (`d` nL droplets, default 4); recipes fit the pipettable volume; concentrations inside the part not pipetted set each variable's starting value (`initial`); `check()` returns `Issue`s (errors block a round) |
 | `space.py` | `RecipeSpace`: one axis per variable (`_Interval`, `_DropletGrid`, `_Levels`, `_Categories`; `_Held` keeps a held variable at its value for new recipes while measured values keep theirs); `sample`, `lhs` (a Latin hypercube, spaced around `existing` recipes by the Morris-Mitchell score `spacing_score` and value swaps in `spread_out`), `snap`, `neighbors`, `features`, `embedding` |
-| `campaign.py` | `Campaign` (data table, rounds, propose, fit, predict, workbook I/O), `Proposal` (a round's recipes and predictions; `.climb()`), `Fitted`; `propose` and `climb` report their parts to `metis.progress` |
+| `campaign.py` | `Campaign` (data table, rounds, propose, fit, predict, workbook I/O), `Proposal` (a round's recipes and predictions; `.climb()`), `Fitted`; `propose` and `climb` report their parts to `metis.progress`. `measurements`, `objective`, `inputs`, `paired`; `simple` (one measured value maximised as it is: the model learns it directly, as in METIS_2); otherwise `fit` builds an `ObjectiveModel`, `Fitted.X`/`.y` are the recipes with a known objective, and `add_round` makes every recipe with each paired category (a Sample ID each, one Data point). Workbook format 2 (format 1, METIS_2, still read) |
+| `objective.py` | the objective: `Objective` (a formula of the inputs, read with `ast` and a whitelist, never run), `input_names`, `combine` (64 quantiles per input, combined as independent), `ObjectiveModel` (one model per measured value, the paired variable among its inputs, presented as one `Surrogate` of the objective; fantasy refits take the original model's predicted values) |
 | `replicates.py` | a row as the mean of n replicates with their standard deviation: `summarise` pools a recipe's rows (as if every replicate had a row), `expand` turns a mean of n into n values with exactly its mean and standard deviation for the model |
 | `models.py` | the model registry: only `tabpfn35` (8 estimators, device auto; 10,000 candidates with a GPU, 1,000 without); `register_model` adds others |
 | `batch.py` | the batch modules: distance penalty (radius 1-3 x the candidates' typical spacing), fantasy, both together |
 | `analysis.py` | PCA map, importance (R2 drop when a variable is shuffled), pairwise interactions (every pair of the given variables; scored in chunks of at most `CHUNK_CELLS` numbers; `interaction_matrix`), progress |
 | `workbook.py` | the Excel file: Experiments, Instructions, Metadata, State (JSON, read back on upload) |
 | `pipetting.py` | wells (96 per plate, `1A` = column 1 row A, filled by column), pipetting sheet (exact Decimal uL), iDOT protocol |
-| `day0.py` | reading data that predates the campaign, and guessing variables from it (`detail_columns` finds the standard deviation and replicate columns by name); the same file format for the concentrations in the part of each sample that is not pipetted; `typical_value` (the starting value of a held variable) |
+| `day0.py` | reading data that predates the campaign, and guessing variables from it (`detail_columns` finds the standard deviation and replicate columns by name, `sd_column` the one of a given measured value); the same file format for the concentrations in the part of each sample that is not pipetted; `typical_value` (the starting value of a held variable) |
 | `tutorial.py` | the Borkowski example and its simulated lab (distance-weighted mean of the 5 nearest measured recipes) |
-| `columns.py` | column names (Sample ID, Round, Data point, Replicate, Plate, Well, prediction columns, Standard deviation, Number of replicates) |
+| `columns.py` | column names (Sample ID, Round, Data point, Replicate, Plate, Well, prediction columns, Standard deviation, Number of replicates; `sd` and `result_columns` for several measured values) |
 
 **Rules worth knowing.**
 - **Rounds and rows.** Round 0 is day-0 data; generated rounds count from 1. Every
@@ -146,7 +147,8 @@ campaign.save('round1.xlsx')      # fill in results, then Campaign.load(...) and
 | --- | --- |
 | `app.py` | entry point: one run = init state, take uploads, draw the screen |
 | `home.py` | three buttons: new campaign, continue (upload workbook), tutorial |
-| `setup_page.py` + `form.py` | the set-up form (variables, liquid handling, strategy); with data, four analysis tabs next to it |
+| `setup_page.py` + `form.py` | the set-up form (measured values, variables, liquid handling, objective, strategy); with data, four analysis tabs next to it |
+| `objective_builder.py` | the Objective section: buttons that add inputs, operators and functions to the formula, Undo/Clear, templates, the active/inactive plasmid set-up, the check and a preview |
 | `round_page.py` | the proposed recipes (editable; edits are snapped and re-predicted), pipetting, map, downloads |
 | `insight.py` + `charts.py` | PCA map, progress (with the results per recipe), importance, interactions (Altair) |
 | `progress_bar.py` | the progress bar of long computations (`metis.progress` reports, time left); holds back a rerun the user asks for until the work is done |

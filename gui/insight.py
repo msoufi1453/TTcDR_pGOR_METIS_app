@@ -68,6 +68,18 @@ def round_name(number):
     return 'Round 0 (day 0 data)' if int(number) == 0 else 'Round {}'.format(int(number))
 
 
+def measured_texts(campaign, samples):
+    """The measured result of each recipe as text: with its replicates for a simple campaign, else
+    the objective followed by each input's mean ("0.42 (active 3.1, inactive 2.3)")."""
+    target = campaign.target
+    if campaign.simple:
+        return [charts.measured(v, s, n) for v, s, n in zip(samples[target], samples[col.SD], samples[col.N])]
+    inputs = list(campaign.inputs)
+    return ['{} ({})'.format(charts.number(row[target]), ', '.join('{} {}'.format(i, charts.number(row[i]))
+                                                               for i in inputs))
+            for _, row in samples.iterrows()]
+
+
 def map_points(campaign, pca, proposed=None, before=None, round_number=None):
     """One row per recipe for the PCA map: the measured ones, the proposed ones and, with
     hill-climbing, the recipes proposed before it."""
@@ -84,8 +96,7 @@ def map_points(campaign, pca, proposed=None, before=None, round_number=None):
         frame['label'] = ['{} · Data point {} (sample {})'.format(round_name(r), p, i) for r, p, i in
                           zip(samples[col.ROUND], samples[col.POINT], samples[col.ID])]
         frame['result'] = samples[target].to_numpy(dtype=float)
-        frame['measured'] = [charts.measured(v, s, n) for v, s, n in zip(samples[target], samples[col.SD],
-                                                                         samples[col.N])]
+        frame['measured'] = measured_texts(campaign, samples)
         frame['predicted'] = [_interval(m, a, b) for m, a, b in zip(samples[predicted], samples[low], samples[high])]
         frames.append(frame)
     for table, group, prefix in ((proposed, charts.PROPOSED, 'P'), (before, charts.BEFORE, 'B')):
@@ -97,8 +108,9 @@ def map_points(campaign, pca, proposed=None, before=None, round_number=None):
         frame['x'], frame['y'], frame['group'] = xy[:, 0], xy[:, 1], group
         frame['round'] = 'Round {}'.format(round_number)
         if group == charts.PROPOSED:            # the Sample IDs the workbook will give these recipes
+            k = len(campaign.paired.categories) if campaign.paired is not None else 1
             frame['label'] = ['Round {} · Data point {} (sample {})'.format(round_number, p,
-                                                                            campaign.next_sample_id + p - 1)
+                                                                            campaign.next_sample_id + (p - 1) * k)
                               for p in table[col.POINT]]
         else:
             frame['label'] = ['Before hill-climbing · Data point {}'.format(p) for p in table[col.POINT]]
@@ -132,7 +144,8 @@ def _details(campaign, points, uid, fitted):
     if row['group'] == charts.MEASURED:
         rows.append(('Predicted before it was measured (80% interval)', row['predicted']))
         data = campaign.data
-        results = data.loc[(data[col.ID] == int(uid[1:])) & data[target].notna()]
+        results = data.loc[(data[col.ID] == int(uid[1:])) & data[campaign.measurements[0]].notna()] \
+            if campaign.simple else data.iloc[0:0]
         if len(results) > 1:            # a row per replicate, or rows of which some hold a mean
             single = bool((reps.counts(results[col.N]) == 1).all())
             rows.append(('Each replicate' if single else 'Each row of results', ', '.join(
@@ -158,7 +171,7 @@ def pca_tab(campaign, proposed=None, before=None, moves=None, round_number=None,
         return
     pca = campaign.pca(recipes=proposed)
     points = map_points(campaign, pca, proposed, before, round_number)
-    variables = [(v.name, v.label) for v in campaign.variables]
+    variables = [(v.name, v.label) for v in campaign.variables if not getattr(v, 'paired', False)]
     paths = _climb_paths(campaign, pca, proposed, moves)
     chart = charts.pca_map(points, campaign.target, variables, pca.explained, paths)
     st.caption(texts.PCA + (' Darker blue = higher {}; the shape tells the round.'.format(campaign.target)
@@ -176,7 +189,7 @@ def pca_tab(campaign, proposed=None, before=None, moves=None, round_number=None,
     else:
         st.caption('Click a point to see all its values, its measured result and the model\'s prediction.')
     with st.expander('All points as a table'):
-        listing = points[['label', 'measured', 'predicted'] + campaign.names].rename(
+        listing = points[['label', 'measured', 'predicted'] + [name for name, _ in variables]].rename(
             columns={'label': 'Recipe', 'measured': 'Measured ' + campaign.target,
                      'predicted': 'Predicted (80% interval)', **{v.name: v.label for v in campaign.variables}})
         st.dataframe(listing, hide_index=True, use_container_width=True)
@@ -186,7 +199,10 @@ def results_table(campaign):
     """One row per measured recipe: round, data point, Sample ID, the variables (with units), the
     mean result, its standard deviation and the number of replicates."""
     samples = campaign.samples().dropna(subset=[campaign.target])
-    table = samples[[col.ROUND, col.POINT, col.ID] + campaign.names + [campaign.target, col.SD, col.N]]
+    names = [v.name for v in campaign.variables if not getattr(v, 'paired', False)]
+    details = [col.SD, col.N] if campaign.simple else [c for i in campaign.inputs
+                                                       for c in (i, '{} SD'.format(i), '{} n'.format(i))]
+    table = samples[[col.ROUND, col.POINT, col.ID] + names + [campaign.target] + details]
     return table.rename(columns={v.name: v.label for v in campaign.variables}).reset_index(drop=True)
 
 
@@ -198,10 +214,12 @@ def progress_tab(campaign, key='setup'):
     if len(table) < 2:
         st.info('Progress over the rounds is shown once two rounds have results.')
     else:
-        spread = ' The bars span one standard deviation either side.' if samples[col.SD].notna().any() else ''
+        bars = campaign.simple and samples[col.SD].notna().any()
+        spread = ' The bars span one standard deviation either side.' if bars else ''
         st.caption('Every measured recipe by round (the mean of its replicates), and the best result so far.' + spread)
-        st.altair_chart(charts.progress(samples, campaign.target, col.ROUND, col.ID, sd_column=col.SD,
-                                        n_column=col.N), use_container_width=True)
+        st.altair_chart(charts.progress(samples, campaign.target, col.ROUND, col.ID,
+                                        sd_column=col.SD if campaign.simple else None,
+                                        n_column=col.N if campaign.simple else None), use_container_width=True)
         st.dataframe(table, hide_index=True, use_container_width=True)
     if not len(samples):
         return
@@ -226,7 +244,7 @@ def _settings():
 
 def _fit(campaign, fitted):
     """``fitted_model``, announced to the progress bar."""
-    with progress.part(0.0, 0.0, 'Fitting the model to {:,} measurements'.format(campaign.measurements)):
+    with progress.part(0.0, 0.0, 'Fitting the model to {:,} samples'.format(campaign.n_measured)):
         return fitted_model(campaign, fitted)
 
 
@@ -234,7 +252,7 @@ def _importance_rows(campaign):
     """Recipes the importance ranking scores: the measurements used, once as they are and once per
     variable and repeat with that variable shuffled."""
     setting = _settings()
-    return min(campaign.measurements, setting['max_rows']) * (1 + len(campaign.variables) * setting['repeats'])
+    return min(campaign.n_measured, setting['max_rows']) * (1 + len(campaign.variables) * setting['repeats'])
 
 
 def _compute_importance(campaign, fitted):

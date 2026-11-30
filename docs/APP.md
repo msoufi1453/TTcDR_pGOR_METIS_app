@@ -1,9 +1,15 @@
-# The METIS app and `metis.campaign`
+# The METIS app and `metis.campaign` (TTcDR / pGOR version)
 
 The app plans an active-learning campaign round by round: it proposes recipes, you measure
 them, it learns and proposes the next ones. Everything it computes comes from the Python
 package `metis.campaign`, so the same campaign can be run from a script or a notebook
 ([In Python](#in-python-metiscampaign)).
+
+This version (TTcDR_pGOR_METIS_app, a fork of METIS_2) can measure several values per
+sample, make every recipe with an active and with an inactive plasmid, and maximise an
+objective built from those values, such as the log2 fold change of active over inactive:
+see [Measured values, plasmids and the objective](#measured-values-plasmids-and-the-objective).
+With one measured value and no paired variable it behaves exactly as METIS_2.
 
 ## Starting the app
 
@@ -113,6 +119,69 @@ measurements leave both empty. The two ways can be mixed, also for one recipe.
 * **The model** (TabPFN cannot take a measurement error per row) learns from a mean of n as
   from n values evenly spread around it with exactly its standard deviation, so a recipe
   weighs the same and shows the same scatter whichever way its replicates were entered.
+* **With several measured values** each has its own standard deviation column ("GFP SD",
+  "OD600 SD"; picked by name in day 0 data, one choice per value), and the Number of
+  replicates is shared by the values of a row.
+
+### Measured values, plasmids and the objective
+
+**Measured values.** Name what you measure in every sample: one value ("Signal"), or several
+separated by commas ("GFP, OD600"). With day 0 data, choose their columns (one or more). Each
+is a result column of the workbook.
+
+**A paired variable: the active and the inactive plasmid.** In a categorical variable's row,
+switch on *Make every recipe with each category (paired)*. New recipes are then chosen for
+the other variables, and each is made once with each category, in separate samples: with
+plasmids `active` and `inactive`, every recipe gives two samples (times the replicates).
+Give the variable the plasmid DNA's pipetted volume to have the dispenser add it; the
+recipes keep room for it. At most one variable is paired.
+
+**The objective: what to maximise.** It is computed from the *inputs*: the measured values,
+or, with a paired variable, each measured value with each category, named after the category
+when there is one measured value (`[active]`, `[inactive]`) and `[GFP @ active]` when there
+are several. Under *Objective* on the set-up screen:
+
+* **Click the pieces to build the formula**: the inputs, the operators (+ - × ÷ power,
+  brackets, comma) and the functions (log2, log10, ln, exp, sqrt, abs, min, max, mean). Each
+  click adds the piece to the end of the formula; *Undo* takes the last one off, *Clear*
+  empties it. The formula box can also be typed in or edited by hand.
+* **Templates**: log2 fold change `log2([A] / [B])`, fold change, difference, relative change,
+  or one value; choose A and B and press *Use it*. They also name the objective.
+* **Set up an active and an inactive plasmid** (shown while nothing is paired): adds the
+  variable "Plasmid" with the categories active and inactive, paired, and makes the
+  objective the log2 fold change of active over inactive. Rename the plasmids and set their
+  volume in the new row.
+* The formula is checked as you change it (it is read, never run as code); a problem says
+  what to fix and blocks the round. With data, the objective of the first recipes is shown.
+* To minimise a value, maximise its negative (`-[x]`) or inverse (`1 / [x]`). With one
+  measured value and nothing paired, the objective is that value unless you write another.
+* For a fold change, prefer the log2: it picks the same best recipe as the plain ratio, but
+  ratios are skewed and blow up when the denominator is small, while on the log scale the
+  uncertainties add up cleanly, so the balance of exploration and exploitation behaves better.
+
+**How the model uses it.** The model learns the measured values, not the objective: one
+TabPFN model per measured value the objective needs, with the paired variable among its
+inputs, so what the two plasmids share is learnt from the samples of both. A recipe's
+objective is predicted from them: each input's predictive distribution is represented by 64
+equally likely values (its own quantiles, not a normal approximation), the inputs are
+combined as independent (all 4,096 combinations for two inputs), and the objective's mean,
+standard deviation and 80% interval are read off. Combinations for which the formula is
+undefined (the log of a negative value, a division by 0) are left out; a recipe for which
+fewer than half are defined is never preferred. Because the two inputs are taken as
+independent, the objective's uncertainty is a little larger than if their errors moved
+together, which means slightly more exploration. The candidate scores, the distance penalty,
+the fantasy batch (picks pretended measured at each input's predicted value), hill-climbing,
+importance and interactions then work on the objective as before. Each prediction asks the
+model for each category, so a round takes about twice as long with two plasmids.
+
+**In the tables and the workbook.** The proposed recipes show the predicted objective with its
+80% interval and each input's prediction ("Predicted active"); the plasmid column is not
+shown, since every recipe is made with each plasmid. In the workbook each category of a
+recipe has its own Sample ID and rows, and the rows of one recipe share its Data point; each
+row has "Predicted Signal" for its own plasmid. The objective of a measured recipe is
+computed from the mean of each input over its replicates; the PCA map, the Progress tab and
+*Results per recipe* show it with every input's mean, standard deviation and number of
+replicates. A recipe measured with one plasmid only teaches the model but has no objective.
 
 ### Liquid handling
 
@@ -257,6 +326,18 @@ batch.table                              # recipes, predictions, 80% intervals
 campaign.add_round(batch)
 plan = campaign.pipetting()              # plan.csv(), plan.idot('MoS', 'round2').data
 campaign.save('round2.xlsx')
+```
+
+Several measured values, a paired plasmid and an objective:
+
+```python
+campaign = Campaign(
+    [Continuous('Mg-glutamate', 0, 10, unit='mM', stock=500),
+     Categorical('Plasmid', ['active', 'inactive'], volume_ul=0.5, paired=True)],
+    measurements=['Signal'], objective='log2([active] / [inactive])', objective_name='log2 fold change',
+    liquid_handling=LiquidHandling(sample_volume_ul=10))
+campaign.inputs                          # {'active': ('Signal', 0), 'inactive': ('Signal', 1)}
+campaign.samples()                       # per recipe: the objective, and each input's mean, SD and n
 ```
 
 Also: `campaign.add_data(table)` (day 0 data; `sd=` and `replicates=` name the columns of a

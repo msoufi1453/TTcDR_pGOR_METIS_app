@@ -14,6 +14,20 @@ Pandi A*‡, Diehl C*, Yazdizadeh Kharrazi A, Scholz SA, Bobkova E, Faure L, Nat
 
 
 
+## TTcDR_pGOR_METIS_app: this version
+A fork of [METIS_2](https://github.com/msoufi1453/METIS_2) (kept as the `upstream` remote) for experiments that
+compare an active and an inactive plasmid. On top of the METIS app it can:
+* measure several values in every sample (for example Signal, or GFP and OD600);
+* make every recipe with each category of a *paired* variable, in separate samples (the active and the inactive
+  plasmid), each with its own Sample ID and the recipe's Data point;
+* maximise an objective built from those values, such as `log2([active] / [inactive])`, put together in the app by
+  clicking the measured values, operators and functions (or typing the formula), with templates and a one-click
+  active/inactive plasmid set-up. The model learns each measured value (the plasmid among its inputs) and predicts
+  the objective, uncertainty included, from their predictive distributions.
+
+With one measured value and nothing paired it behaves as METIS_2. Details: [docs/APP.md](docs/APP.md), section
+"Measured values, plasmids and the objective". To bring in later METIS_2 changes: `git pull upstream main`.
+
 ## The METIS app
 A point-and-click app plans a campaign round by round: define the variables, get the recipes of each round
 (a Latin hypercube first, then chosen by TabPFN-3.5), download a workbook to fill in, upload it to continue.

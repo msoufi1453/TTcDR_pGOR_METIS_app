@@ -68,6 +68,29 @@ DAY0_N_HELP = ('For rows that hold the mean of several replicates: the column wi
                'Empty means a single measurement. The model learns from such a row as from that many measurements '
                'with the same mean and standard deviation.')
 
+MEASURED_HELP = ('What you measure in every sample, for example Signal, or GFP, OD600. Each becomes a result column of '
+                 'the workbook. Below, under Objective, you choose what to maximise from them.')
+
+MEASURED_DAY0_HELP = ('The columns with values measured in every sample (one or more). Under Objective you choose what '
+                      'to maximise from them; the model learns each of them.')
+
+PAIRED_HELP = ('For a variable that every recipe is made with in each of its categories, in separate samples: an '
+               'active and an inactive plasmid, say. New recipes are chosen for the other variables, and each is made '
+               'once with each category. The objective can then compare them (log2 of active over inactive, for '
+               'example), and the model learns from the samples of every category.')
+
+OBJECTIVE_HELP = ('What the campaign maximises, computed from what you measure. The model learns each measured value '
+                  '(with a paired variable, at each of its categories) and predicts the objective from them, '
+                  'uncertainty included. With one measured value and nothing paired, the objective is that value.')
+
+PLASMID_SETUP = ('Adds a variable "Plasmid" with the categories active and inactive, made with every recipe, and sets '
+                 'the objective to the log2 fold change, active over inactive. Rename the plasmids and set their '
+                 'pipetted volume in the new variable row.')
+
+FORMULA_HELP = ('Inputs in square brackets, numbers, + - * / ^ and parentheses, and log2, log10, ln, exp, sqrt, abs, '
+                'min, max and mean. Write 2 * [x], not 2[x]. To minimise something, maximise its negative (-[x]) or '
+                'its inverse (1 / [x]).')
+
 DOWNLOAD_STEPS = '''
 1. Download the workbook and run the experiments in its **Experiments** sheet (the highlighted rows).
 2. Type each result into the **{target}** column. One row is one measurement: replicates have their own rows.

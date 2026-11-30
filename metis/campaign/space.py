@@ -375,6 +375,8 @@ class RecipeSpace:
     def _axis(self, variable, extra):
         if variable.held:
             return self._held_axis(variable, extra)
+        if getattr(variable, 'paired', False):          # recipes are drawn at its first category, then made with each
+            return _Held(_Categories(variable, self.liquid, extra), variable.categories[0])
         if variable.kind == 'categorical':
             return _Categories(variable, self.liquid, extra)
         if variable.kind == 'discrete':

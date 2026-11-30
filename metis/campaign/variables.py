@@ -12,6 +12,11 @@ reliably, such as an extract batch or a temperature. New recipes all keep that v
 the candidate recipes, the Latin hypercube and hill-climbing leave it alone, while the
 model still learns from the values it had in the data. A held numeric variable needs a
 stock only if the dispenser adds it.
+
+A categorical variable can be *paired* (``paired=True``): every recipe is then made once with
+each of its categories, in separate samples, for example with an active and with an inactive
+plasmid. The objective can then compare them (``metis.campaign.objective``). At most one
+variable is paired.
 """
 import math
 from dataclasses import dataclass
@@ -173,11 +178,13 @@ class Discrete:
 class Categorical:
     """``volume_ul``: with liquid handling, the volume dispensed per sample of the chosen
     category's own liquid. 0 means the category is not pipetted (set by hand). With
-    ``held_at`` (one of the categories), every new recipe keeps that category."""
+    ``held_at`` (one of the categories), every new recipe keeps that category. With
+    ``paired``, every recipe is made once with each category (at least two)."""
     name: str
     categories: tuple
     volume_ul: float = 0.0
     held_at: str = None
+    paired: bool = False
     kind: ClassVar[str] = 'categorical'
     numeric: ClassVar[bool] = False
 
@@ -203,7 +210,12 @@ class Categorical:
         if held is not None and held not in categories:
             raise VariableError('{} is held at "{}", which is not one of its categories: add it to them.'.format(
                 name, held))
-        _set(self, name=name, categories=tuple(categories), volume_ul=volume, held_at=held)
+        paired = bool(self.paired)
+        if paired and held is not None:
+            raise VariableError('{} cannot be both held at one category and made with every category.'.format(name))
+        if paired and len(categories) < 2:
+            raise VariableError('{} is made with every category, so it needs at least two.'.format(name))
+        _set(self, name=name, categories=tuple(categories), volume_ul=volume, held_at=held, paired=paired)
 
     unit = ''
     stock = None
@@ -220,13 +232,17 @@ class Categorical:
 
     @property
     def varies(self):
-        """True when there is more than one category and the variable is not held."""
-        return len(self.categories) > 1 and not self.held
+        """True when new recipes choose among its categories: more than one, not held and not
+        paired (a paired variable is not chosen: every recipe is made with each category)."""
+        return len(self.categories) > 1 and not self.held and not self.paired
 
     def to_dict(self):
-        """JSON-ready description."""
-        return _with_held({'type': self.kind, 'name': self.name, 'categories': list(self.categories),
+        """JSON-ready description (``paired`` only when set)."""
+        data = _with_held({'type': self.kind, 'name': self.name, 'categories': list(self.categories),
                            'volume_ul': self.volume_ul}, self.held_at)
+        if self.paired:
+            data['paired'] = True
+        return data
 
 
 KINDS = {cls.kind: cls for cls in (Continuous, Discrete, Categorical)}
@@ -241,24 +257,38 @@ def from_dict(data):
     return KINDS[kind](**data)
 
 
+def paired_variable(variables):
+    """The paired variable (every recipe is made with each of its categories), or None."""
+    return next((v for v in variables if getattr(v, 'paired', False)), None)
+
+
 def check_variables(variables, target, max_variables=None):
-    """Raise ``VariableError`` unless the variables form a usable design."""
+    """Raise ``VariableError`` unless the variables form a usable design. ``target``: the name of
+    the measured value, or a list of every name the data table uses for results (measurements,
+    the objective, its inputs), which no variable may take."""
     variables = list(variables)
     if not variables:
         raise VariableError('Add at least one variable.')
     if max_variables is not None and len(variables) > max_variables:
         raise VariableError('{} variables, but this model takes at most {:,}.'.format(len(variables), max_variables))
-    target = ' '.join(str(target or '').split())
-    if not target:
+    targets = [target] if isinstance(target, str) or target is None else list(target)
+    targets = [' '.join(str(t or '').split()) for t in targets]
+    if not targets or not all(targets):
         raise VariableError('Name the value you measure (the result to maximise).')
-    if target.lower() in {name.lower() for name in columns.BOOKKEEPING + columns.RESULT_DETAILS +
-                          (columns.LOW, columns.HIGH)}:
-        raise VariableError('"{}" is the name of another column of the data table; give the measured value another '
-                            'name.'.format(target))
+    taken = {n.lower() for n in columns.BOOKKEEPING + columns.RESULT_DETAILS + (columns.LOW, columns.HIGH)}
+    for name in targets:
+        if name.lower() in taken:
+            raise VariableError('"{}" is the name of another column of the data table; give the measured value '
+                                'another name.'.format(name))
+    reserved = set().union(*(columns.reserved(name) for name in targets))
+    paired = [v for v in variables if getattr(v, 'paired', False)]
+    if len(paired) > 1:
+        raise VariableError('Only one variable can be made with every category: {} and {} both are.'.format(
+            paired[0].name, paired[1].name))
     taken, labels = {}, {}
     for variable in variables:
         key = variable.name.lower()
-        if key in columns.reserved(target):
+        if key in reserved:
             raise VariableError('"{}" is used for a column of the data table; choose another name.'.format(
                 variable.name))
         if key in taken:

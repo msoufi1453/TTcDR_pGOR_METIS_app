@@ -4,7 +4,7 @@ import streamlit as st
 
 from metis.campaign import MODELS, Campaign, CampaignError, VariableError, day0, has_gpu, model_spec
 
-from . import form, insight, progress_bar, state, texts
+from . import form, insight, objective_builder, progress_bar, state, texts
 
 MAX_SAMPLES, MAX_REPLICATES = 960, 12
 
@@ -16,7 +16,8 @@ def known_columns():
         data = ss.base.data
         return {name for name in data.columns if data[name].notna().all()}
     if ss.day0 is not None:
-        return set(ss.day0['frame'].columns) - {ss.get('f_day0_target')} - set(state.day0_details())
+        sds, replicates = state.day0_details()
+        return set(ss.day0['frame'].columns) - set(state.day0_measurements()) - set(sds.values()) - {replicates}
     return None
 
 
@@ -33,15 +34,17 @@ def build_campaign(design):
         return None, None
     try:
         if ss.base is not None:
-            campaign = ss.base.redesign(design.variables, design.liquid, fill=design.fill)
+            campaign = ss.base.redesign(design.variables, design.liquid, fill=design.fill, objective=design.formula,
+                                        objective_name=design.objective_name)
             campaign.model_options, campaign.seed = model_options(), int(ss.f_seed)
             return campaign, None
-        target = ss.f_day0_target if ss.day0 is not None else ss.f_target
-        campaign = Campaign(design.variables, target=target, liquid_handling=design.liquid, model=state.model_key(),
-                            seed=int(ss.f_seed), name=ss.f_name, model_options=model_options())
+        campaign = Campaign(design.variables, liquid_handling=design.liquid, model=state.model_key(),
+                            seed=int(ss.f_seed), name=ss.f_name, model_options=model_options(),
+                            measurements=design.measurements, objective=design.formula,
+                            objective_name=design.objective_name)
         if ss.day0 is not None:
-            sd, replicates = state.day0_details()
-            campaign.add_data(ss.day0['frame'], fill=design.fill, sd=sd, replicates=replicates)
+            sds, replicates = state.day0_details()
+            campaign.add_data(ss.day0['frame'], fill=design.fill, sd=sds, replicates=replicates)
         return campaign, None
     except (VariableError, CampaignError) as error:
         return None, str(error)
@@ -50,18 +53,18 @@ def build_campaign(design):
 def _day0_section(design):
     ss = st.session_state
     st.subheader('Day 0 data (optional)')
-    st.caption('Results you already have. A CSV or Excel table: one column per variable, one for the measured '
-               'value, and one row per measurement (replicates of a recipe are rows of their own). Or one row for '
-               'the mean of a recipe\'s replicates, with their standard deviation and their number in two more '
-               'columns.')
+    st.caption('Results you already have. A CSV or Excel table: one column per variable, one per measured value, '
+               'and one row per sample (replicates of a recipe are rows of their own; with a paired variable, such as '
+               'the plasmid, each category of a recipe is a row of its own). Or one row for the mean of a recipe\'s '
+               'replicates, with their standard deviation and number in more columns.')
     left, right = st.columns([3, 1])
     upload = left.file_uploader('Upload day 0 data', type=['csv', 'xlsx'], key='u_day0_{}'.format(ss.uploads))
     if upload is not None and ss.get('day0_file') != upload.file_id:
         ss.day0_file = upload.file_id
         ss.inbox_day0 = (upload.name, upload.getvalue())
         st.rerun()
-    target = ss.get('f_day0_target') if ss.day0 is not None else ss.f_target
-    right.download_button('Download a template', day0.template(design.variables, target).encode('utf-8-sig'),
+    measured = form.measured_values() or ['Result']
+    right.download_button('Download a template', day0.template(design.variables, measured).encode('utf-8-sig'),
                           file_name='day0_template.csv', mime='text/csv', key='d_template',
                           help='A CSV with the right header for the variables below and three example rows: the '
                                'first two are a replicate pair, the third the mean of three replicates with their '
@@ -70,25 +73,29 @@ def _day0_section(design):
     if ss.day0_error:
         st.error(ss.day0_error)
     if ss.day0 is None:
-        st.text_input('Name of the measured value (the result to maximise)', key='f_target',
-                      help='For example sfGFP or DNA replication. It names the result column of the workbook.')
+        st.text_input('Measured values (separate several with commas)', key='f_target', help=texts.MEASURED_HELP)
         return
     frame = ss.day0['frame']
     st.success('Day 0 data: {} ({} rows, {} columns).'.format(ss.day0['name'], len(frame), frame.shape[1]))
     columns = st.columns([2, 2, 1])
-    columns[0].selectbox('Column with the measured value (the result to maximise)', day0.numeric_columns(frame),
-                         key='f_day0_target')
+    numeric = day0.numeric_columns(frame)
+    ss.f_day0_measures = [c for c in ss.get('f_day0_measures') or [] if c in numeric]
+    columns[0].multiselect('Columns with measured values', numeric, key='f_day0_measures',
+                           help=texts.MEASURED_DAY0_HELP)
     columns[1].button('Make the variables from the day 0 columns', key='b_from_day0', on_click=state.rows_from_day0,
                       help='Replaces the variable rows below: numeric columns with up to 10 different values '
-                           'become discrete, other numeric columns continuous, text columns categorical.',
+                           'become discrete, other numeric columns continuous, text columns categorical. The '
+                           'measured values and their standard deviation and replicate columns are left out.',
                       use_container_width=True)
     columns[2].button('Remove day 0 data', key='b_remove_day0', on_click=state.remove_day0, use_container_width=True)
     options = state.day0_detail_options()
-    details = st.columns(2)
-    details[0].selectbox('Column with the standard deviation (optional)', options, key='f_day0_sd',
-                         format_func=_column_name, help=texts.DAY0_SD_HELP)
-    details[1].selectbox('Column with the number of replicates (optional)', options, key='f_day0_n',
-                         format_func=_column_name, help=texts.DAY0_N_HELP)
+    measured = state.day0_measurements()
+    details = st.columns(max(len(measured), 1) + 1)
+    for k, m in enumerate(measured):
+        details[k].selectbox('Standard deviation of {} (optional)'.format(m), options, key=state.sd_key(m),
+                             format_func=_column_name, help=texts.DAY0_SD_HELP)
+    details[-1].selectbox('Number of replicates (optional)', options, key='f_day0_n', format_func=_column_name,
+                          help=texts.DAY0_N_HELP)
     for column, reason in ss.day0.get('skipped') or []:
         st.caption('Column "{}" was not made a variable: {}.'.format(column, reason))
     with st.expander('Preview'):
@@ -108,9 +115,9 @@ def _data_summary(base):
     best = base.best()
     columns = st.columns(4)
     columns[0].metric('Rounds with results', len([r for r in base.rounds if r > 0]) or '–')
-    columns[1].metric('Recipes measured', base.data['Sample ID'].nunique())
-    columns[2].metric('Measurements', base.measurements, help='Replicates count one each, also when a row holds '
-                                                              'their mean.')
+    columns[1].metric('Recipes measured', base.n_recipes)
+    columns[2].metric('Samples measured', base.n_measured, help='Replicates count one each, also when a row holds '
+                                                                 'their mean.')
     columns[3].metric('Best {} so far'.format(base.target), '–' if best is None else '{:.4g}'.format(best[base.target]))
 
 
@@ -217,9 +224,11 @@ def _issues_section(design, campaign, message):
 def _day0_results():
     """Rows with a result in the uploaded day 0 data (0 without an upload)."""
     ss = st.session_state
-    if ss.day0 is None or ss.get('f_day0_target') not in ss.day0['frame'].columns:
+    measured = state.day0_measurements()
+    if ss.day0 is None or not measured:
         return 0
-    return int(pd.to_numeric(ss.day0['frame'][ss.f_day0_target], errors='coerce').notna().sum())
+    values = ss.day0['frame'][measured].apply(pd.to_numeric, errors='coerce')
+    return int(values.notna().any(axis=1).sum())
 
 
 def is_guided():
@@ -232,7 +241,7 @@ def is_guided():
     """
     ss = st.session_state
     if ss.base is not None:
-        return len(ss.base.measured) >= 2
+        return ss.base.can_guide()
     return bool(ss.f_use_day0) and _day0_results() >= 2
 
 
@@ -320,8 +329,15 @@ def _form(design, campaign, message):
     size[0].number_input('Recipes per round', min_value=1, max_value=MAX_SAMPLES, step=1, key='f_samples')
     size[1].number_input('Replicates of each recipe', min_value=1, max_value=MAX_REPLICATES, step=1,
                          key='f_replicates', help='Each replicate is its own well and its own row of results.')
+    paired = next((v for v in design.variables if getattr(v, 'paired', False)), None)
+    if paired is not None:
+        k = len(paired.categories)
+        st.caption('Every recipe is made with each {} ({}): {} recipes x {} x {} replicate{} = {} samples.'.format(
+            paired.name, ', '.join(paired.categories), int(ss.f_samples), k, int(ss.f_replicates),
+            's' if int(ss.f_replicates) != 1 else '', int(ss.f_samples) * k * int(ss.f_replicates)))
     _liquid_section(design)
     _variables_section(known_columns())
+    objective_builder.render(design, campaign)
     ready = _issues_section(design, campaign, message)
     guided = is_guided()
     _strategy_section(campaign, guided)

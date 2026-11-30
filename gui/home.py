@@ -9,6 +9,8 @@ def render():
     _, middle, _ = st.columns([1, 2, 1])
     with middle:
         st.title('METIS')
+        st.caption('TTcDR / pGOR version: several measured values, active and inactive '
+                   'plasmids, and an objective you build from them.')
         st.write(texts.INTRO)
         st.button('Start a new campaign', type='primary', key='b_new', on_click=state.start_new,
                   use_container_width=True)

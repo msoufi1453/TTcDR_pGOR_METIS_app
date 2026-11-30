@@ -1,9 +1,11 @@
-"""The set-up form: the variable rows and what they mean as ``metis.campaign`` objects."""
+"""The set-up form: the variable rows, the measured values and the objective, and what they mean
+as ``metis.campaign`` objects."""
 from dataclasses import dataclass, field
 
 import streamlit as st
 
 from metis.campaign import MAX_LEVELS, Categorical, Continuous, Discrete, LiquidHandling, VariableError, day0
+from metis.campaign.objective import Objective, ObjectiveError, input_names
 
 from . import state, texts
 
@@ -20,6 +22,12 @@ class Design:
     reserved: dict = None                           # concentrations inside the part the dispenser does not add
     reserved_ignored: list = field(default_factory=list)    # their file's columns that are not numeric variables
     reserved_error: str = None                      # why that file cannot be used
+    measurements: list = field(default_factory=list)        # the values measured in every sample
+    inputs: dict = field(default_factory=dict)      # what the objective can use: {input: (measurement, category)}
+    formula: str = None                             # the objective (None: the one input itself)
+    objective_name: str = None
+    objective_error: str = None                     # why the objective cannot be used
+    paired_pending: list = field(default_factory=list)      # paired variables whose rows still have a problem
 
     @property
     def ready(self):
@@ -56,11 +64,14 @@ def _past_value(r, kind, name, column):
 
 
 def _hold_line(r, kind):
-    """The switch that holds a variable at one value in new recipes, and that value."""
+    """The switch that holds a variable at one value in new recipes, and that value; for a
+    categorical variable also the switch that makes every recipe with each category (paired)."""
     ss = st.session_state
-    left, right, _ = st.columns([2.4, 2.2, 4.4])
+    left, right, paired = st.columns([2.4, 2.2, 4.4])
     left.toggle('Hold at one value in new recipes', key=_key(r, 'hold'), on_change=state.prefill_held, args=(r,),
                 help=texts.HOLD_HELP)
+    if kind == 'categorical':
+        paired.toggle('Make every recipe with each category (paired)', key=_key(r, 'paired'), help=texts.PAIRED_HELP)
     if not ss.get(_key(r, 'hold')):
         return
     if kind == 'categorical':
@@ -167,7 +178,7 @@ def _read_row(r, position, liquid_on, known_columns, design):
                 variable = Discrete(name, values, unit=unit, stock=stock or None, held_at=held)
             else:
                 variable = Categorical(name, values, volume_ul=ss.get(_key(r, 'volume')) or 0.0 if liquid_on else 0.0,
-                                       held_at=held)
+                                       held_at=held, paired=bool(ss.get(_key(r, 'paired'))))
         except VariableError as error:
             problems.append(str(error))
     if not problems and known_columns is not None and name not in known_columns:
@@ -179,6 +190,8 @@ def _read_row(r, position, liquid_on, known_columns, design):
     design.problems += problems
     if not problems:
         design.variables.append(variable)
+    elif kind == 'categorical' and ss.get(_key(r, 'paired')):
+        design.paired_pending.append(label)
 
 
 def partial_sample():
@@ -213,6 +226,49 @@ def _read_reserved(design):
     return design.reserved
 
 
+def measured_values():
+    """The values measured in every sample: the campaign's when continuing one, the day 0 columns
+    chosen, or the names typed in (separated by commas)."""
+    ss = st.session_state
+    if ss.base is not None:
+        return list(ss.base.measurements)
+    if ss.day0 is not None:
+        return state.day0_measurements()
+    return state.measured_names(ss.f_target)
+
+
+def _read_objective(design):
+    """The measured values, the inputs the objective can use and the objective itself, checked."""
+    ss = st.session_state
+    design.measurements = measured_values()
+    if not design.measurements:
+        design.problems.append('Name the value you measure (or choose its column in the day 0 data).')
+        return
+    paired = [v for v in design.variables if getattr(v, 'paired', False)]
+    if len(paired) > 1:
+        design.problems.append('Only one variable can make every recipe with each category: {} and {} both do.'.format(
+            paired[0].name, paired[1].name))
+        return
+    design.inputs = input_names(design.measurements, paired[0].categories if paired else None)
+    formula, name = (ss.f_objective or '').strip(), (ss.f_objective_name or '').strip()
+    design.objective_name = name or None
+    if not paired and design.paired_pending:        # its row's own problem is listed: check the objective after
+        return
+    if not formula:
+        if len(design.inputs) == 1:
+            return                                  # the one measured value, maximised as it is
+        design.objective_error = 'Write the objective (under Objective): what to maximise, from {}.'.format(
+            ', '.join('[{}]'.format(i) for i in design.inputs))
+    else:
+        try:
+            Objective(formula, list(design.inputs), name)
+            design.formula = formula
+        except ObjectiveError as error:
+            design.objective_error = 'The objective cannot be used: {}'.format(error)
+    if design.objective_error:
+        design.problems.append(design.objective_error)
+
+
 def read(known_columns=None):
     """The form as a ``Design``. ``known_columns``: the columns of the data so far (None without data)."""
     ss = st.session_state
@@ -222,6 +278,7 @@ def read(known_columns=None):
     names = [v.name.lower() for v in design.variables]
     for name in sorted({n for n in names if names.count(n) > 1}):
         design.problems.append('Two variables are called "{}".'.format(name))
+    _read_objective(design)
     if ss.f_lh:
         reserved = _read_reserved(design) if partial_sample() else None
         try:

@@ -283,7 +283,8 @@ def test_day0_data_makes_the_variables_and_guides_round_one():
     ok(at.button(key='b_new').click().run())
     at.session_state['inbox_day0'] = ('before.csv', DAY0.encode())
     ok(at.run())
-    assert at.session_state['day0']['frame'].shape == (8, 5) and at.selectbox(key='f_day0_target').value == 'sfGFP'
+    assert at.session_state['day0']['frame'].shape == (8, 5)
+    assert at.multiselect(key='f_day0_measures').value == ['sfGFP']
     rows = at.session_state['rows']
     assert [at.text_input(key='row{}_name'.format(r)).value for r in rows] == ['Mg', 'K', 'Promoter']
     assert [at.radio(key='row{}_kind'.format(r)).value for r in rows] == ['Discrete', 'Discrete', 'Categorical']
@@ -341,8 +342,8 @@ def test_day0_data_with_means_standard_deviations_and_replicates():
     ok(at.button(key='b_new').click().run())
     at.session_state['inbox_day0'] = ('means.csv', DAY0_MEANS.encode())
     ok(at.run())
-    assert at.selectbox(key='f_day0_target').value == 'sfGFP'                       # not the last numeric column
-    assert (at.selectbox(key='f_day0_sd').value, at.selectbox(key='f_day0_n').value) == ('sfGFP SD',
+    assert at.multiselect(key='f_day0_measures').value == ['sfGFP']                       # not the last numeric column
+    assert (at.selectbox(key='f_day0_sd::sfGFP').value, at.selectbox(key='f_day0_n').value) == ('sfGFP SD',
                                                                                           'Number of replicates')
     rows = at.session_state['rows']
     assert [at.text_input(key='row{}_name'.format(r)).value for r in rows] == ['Mg', 'K', 'Promoter']
@@ -350,13 +351,13 @@ def test_day0_data_with_means_standard_deviations_and_replicates():
     at.number_input(key='row{}_stock'.format(rows[1])).set_value(4000.0)
     ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
     assert not at.error and not at.button(key='b_generate').disabled
-    ok(at.selectbox(key='f_day0_sd').set_value(None).run())                         # the means then lack a spread
+    ok(at.selectbox(key='f_day0_sd::sfGFP').set_value(None).run())                 # the means then lack a spread
     assert 'Line 4: 3 replicates but no standard deviation' in at.error[0].value
-    ok(at.selectbox(key='f_day0_sd').set_value('sfGFP SD').run())
+    ok(at.selectbox(key='f_day0_sd::sfGFP').set_value('sfGFP SD').run())
     assert not at.error
     ok(at.button(key='b_generate').click().run())
     campaign = at.session_state['round']['campaign']
-    assert campaign.measurements == 9 and campaign.samples()[col.N].tolist() == [2, 3, 1, 2, 1]
+    assert campaign.n_measured == 9 and campaign.samples()[col.N].tolist() == [2, 3, 1, 2, 1]
     assert campaign.samples()[col.SD].iloc[[1, 3]].tolist() == [0.1, 0.2] and not at.get('progress')
     ok(at.button(key='b_back').click().run())
     assert any(e.label.startswith('Results per recipe') for e in at.expander)        # the Progress tab's table
@@ -367,12 +368,116 @@ def test_day0_data_with_means_standard_deviations_and_replicates():
     assert at.session_state['base'].samples()[col.N].tolist() == [2, 3, 1, 2, 1]
 
 
+def formula(at):
+    return at.text_input(key='f_objective').value
+
+
+def test_the_objective_builder_and_an_active_and_an_inactive_plasmid():
+    at = new_campaign_with_three_variables(start())
+    ok(at.text_input(key='f_target').set_value('Signal').run())
+    assert any('Maximising the measured value **Signal** as it is' in s.value for s in at.success)
+    ok(at.button(key='b_obj_plasmid').click().run())                             # the set-up button
+    rows = at.session_state['rows']
+    assert len(rows) == 4 and at.text_input(key='row{}_name'.format(rows[-1])).value == 'Plasmid'
+    assert at.toggle(key='row{}_paired'.format(rows[-1])).value is True
+    assert formula(at) == 'log2([active] / [inactive])' and at.text_input(key='f_objective_name').value == \
+        'log2 fold change'
+    assert any('Maximising **log2 fold change** = log2([active] / [inactive])' in s.value for s in at.success)
+    assert not at.button(key='b_generate').disabled
+    ok(at.button(key='b_obj_clear').click().run())
+    assert formula(at) == '' and at.button(key='b_generate').disabled
+    assert any('Write the objective' in e.value for e in at.error)
+    for key in ('b_obj_in_0', 'b_obj_op_3', 'b_obj_in_1'):                         # [active], /, [inactive]
+        ok(at.button(key=key).click().run())
+    assert formula(at) == '[active] / [inactive]' and not at.button(key='b_generate').disabled
+    ok(at.button(key='b_obj_undo').click().run())
+    assert formula(at) == '[active] /' and any('not complete' in e.value for e in at.error)
+    for key in ('b_obj_fn_0', 'b_obj_in_1', 'b_obj_op_6'):                         # log2(, [inactive], )
+        ok(at.button(key=key).click().run())
+    assert formula(at) == '[active] / log2([inactive])' and not at.button(key='b_generate').disabled
+    ok(at.text_input(key='f_objective').set_value('[active] / [other]').run())   # typed by hand
+    assert any('no input called [other]' in e.value for e in at.error) and at.button(key='b_generate').disabled
+    ok(at.selectbox(key='f_obj_template').set_value('Difference: A - B').run())
+    ok(at.button(key='b_obj_template').click().run())
+    assert formula(at) == '[active] - [inactive]' and at.text_input(key='f_objective_name').value == 'Difference'
+    ok(at.button(key='b_generate').click().run())
+    rnd = at.session_state['round']
+    campaign = rnd['campaign']
+    assert campaign.target == 'Difference' and campaign.paired.name == 'Plasmid' and not rnd['proposal'].guided
+    loaded = Campaign.from_workbook(rnd['staged']['plain']['workbook'], require_results=False)
+    assert len(loaded.pending) == 20 and loaded.data['Plasmid'].tolist()[:2] == ['active', 'inactive']
+    assert loaded.objective.text == '[active] - [inactive]'
+    assert any('10 recipes x 2 Plasmid x 1 replicate = **20 rows to fill in**' in m.value for m in at.markdown)
+
+
+DAY0_PLASMIDS = 'Mg (mM),K (mM),Plasmid,Signal\n' + ''.join(
+    '{},{},{},{}\n'.format(mg, k, plasmid, (1 + k / 100) * (1 + 0.08 * mg if plasmid == 'active' else 1))
+    for mg, k in [(1, 40), (3, 80), (5, 120), (7, 160), (9, 40)] for plasmid in ('active', 'inactive'))
+
+
+def test_day0_data_with_an_active_and_an_inactive_plasmid():
+    at = start()
+    ok(at.button(key='b_new').click().run())
+    at.session_state['inbox_day0'] = ('plasmids.csv', DAY0_PLASMIDS.encode())
+    ok(at.run())
+    assert at.multiselect(key='f_day0_measures').value == ['Signal']
+    rows = at.session_state['rows']
+    assert [at.text_input(key='row{}_name'.format(r)).value for r in rows] == ['Mg', 'K', 'Plasmid']
+    at.number_input(key='row{}_stock'.format(rows[0])).set_value(500.0)
+    at.number_input(key='row{}_stock'.format(rows[1])).set_value(4000.0)
+    ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
+    assert not at.warning and not at.error                                      # Signal maximised as it is
+    ok(at.toggle(key='row{}_paired'.format(rows[2])).set_value(True).run())
+    assert any('Write the objective' in w.value for w in at.warning) and at.button(key='b_generate').disabled
+    ok(at.button(key='b_obj_template').click().run())                           # log2 fold change, active over inactive
+    assert formula(at) == 'log2([active] / [inactive])' and not at.warning and not at.error
+    assert any('log2 fold change' in frame.value.columns for frame in at.dataframe)      # the preview
+    ok(at.button(key='b_generate').click().run())
+    rnd = at.session_state['round']
+    assert not rnd['proposal'].guided and rnd['proposal'].settings['spaced_around_recipes'] == 5     # recipes, not rows
+    samples = rnd['campaign'].samples()
+    mg = np.array([1, 3, 5, 7, 9])
+    assert samples['log2 fold change'].to_numpy() == pytest.approx(np.log2(1 + 0.08 * mg))
+    assert rnd['campaign'].data[col.POINT].tolist() == [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+
+
+def test_plasmids_added_to_day0_data_without_them():
+    at = start()
+    ok(at.button(key='b_new').click().run())
+    at.session_state['inbox_day0'] = ('before.csv', DAY0.encode())                 # 8 rows, 7 recipes, no plasmid
+    ok(at.run())
+    rows = at.session_state['rows']
+    at.number_input(key='row{}_stock'.format(rows[0])).set_value(500.0)
+    at.number_input(key='row{}_stock'.format(rows[1])).set_value(4000.0)
+    ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
+    ok(at.button(key='b_obj_plasmid').click().run())
+    plasmid = at.session_state['rows'][-1]
+    assert formula(at) == 'log2([active] / [inactive])' and at.button(key='b_generate').disabled
+    assert any('checked once the paired variable Plasmid is complete' in i.value for i in at.info)
+    assert not any('no input called' in e.value for e in at.error)                 # only the row's own problem
+    assert any('Plasmid: enter the value it had in the data so far' in w.value for w in at.warning)
+    assert 'b_obj_plasmid' not in [b.key for b in at.button]
+    ok(at.text_input(key='row{}_past'.format(plasmid)).set_value('active').run())
+    assert any('Maximising **log2 fold change**' in s.value for s in at.success) and not at.error
+    ok(at.button(key='b_generate').click().run())
+    rnd = at.session_state['round']
+    data = rnd['campaign'].data
+    assert data['Plasmid'].eq('active').all() and rnd['campaign'].n_recipes == 7
+    filled = Campaign.from_workbook(rnd['staged']['plain']['workbook'], require_results=False)
+    assert len(filled.pending) == 20 and filled.n_recipes == 17
+    filled.data['sfGFP'] = filled.data['sfGFP'].fillna(1.5)
+    again = start()
+    again.session_state['inbox_workbook'] = filled.to_workbook()
+    ok(again.run())
+    assert [m.value for m in again.metric[1:3]] == ['17', '28']                     # recipes; samples, both plasmids
+
+
 def test_tutorial_runs_two_rounds_with_the_simulated_lab():
     at = start()
     ok(at.button(key='b_tutorial').click().run())
     assert at.session_state['mode'] == 'tutorial' and len(at.session_state['rows']) == 11
     assert at.title[0].value == 'Tutorial: Borkowski tutorial' and 'step 1 of 3' in at.expander[0].markdown[0].value
-    assert at.selectbox(key='f_day0_target').value == 'Yield' and not at.warning and not at.error
+    assert at.multiselect(key='f_day0_measures').value == ['Yield'] and not at.warning and not at.error
     assert not at.button(key='b_generate').disabled and at.slider(key='f_exploit').value == 0.5
     ok(at.selectbox(key='f_model').set_value(FAST_LABEL).run())
     ok(at.button(key='b_generate').click().run())

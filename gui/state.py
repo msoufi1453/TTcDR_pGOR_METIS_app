@@ -23,7 +23,8 @@ def form_defaults():
             'f_samples': 10, 'f_replicates': 1, 'f_lh': True, 'f_droplet': 4.0, 'f_volume': 10.0,
             'f_pipettable': None, 'f_reserved_file': None, 'f_diluent': 'Water', 'f_use_day0': False, 'f_exploit': 0.5,
             'f_penalty_on': False, 'f_penalty': 0.0, 'f_fantasy': False, 'f_estimators': 8, 'f_seed': 0,
-            'f_climb_moves': 20, 'f_initials': ''}
+            'f_climb_moves': 20, 'f_initials': '', 'f_objective': '', 'f_objective_name': '',
+            'f_obj_template': 'log2 fold change: log2(A / B)', 'f_obj_a': None, 'f_obj_b': None}
 
 
 def init():
@@ -104,6 +105,7 @@ def add_row(variable=None):
         for k, category in enumerate(variable.categories):
             ss['row{}_c{}'.format(r, k)] = category
     ss['row{}_hold'.format(r)], ss['row{}_held'.format(r)] = variable.held, variable.held_at
+    ss['row{}_paired'.format(r)] = bool(getattr(variable, 'paired', False))
     return r
 
 
@@ -188,7 +190,7 @@ def start_tutorial():
     _clear_work()
     frame = tutorial.day0()
     ss.day0 = {'name': 'Borkowski et al. 2020, first plate', 'frame': frame, 'raw': frame}
-    ss.f_day0_target = tutorial.TARGET
+    ss.f_day0_measures = [tutorial.TARGET]
     ss.f_name = tutorial.NAME
     ss.f_volume = tutorial.SAMPLE_VOLUME_UL
     set_rows(tutorial.variables())
@@ -203,7 +205,9 @@ def open_campaign(campaign, mode='continue'):
     _clear_work()
     ss.base = campaign
     ss.mode = mode
-    ss.f_name, ss.f_target, ss.f_seed = campaign.name, campaign.target, campaign.seed
+    ss.f_name, ss.f_target, ss.f_seed = campaign.name, ', '.join(campaign.measurements), campaign.seed
+    if not campaign.simple:
+        ss.f_objective, ss.f_objective_name = campaign.objective.text, campaign.target
     ss.f_model = MODELS[campaign.model].label
     if 'n_estimators' in campaign.model_options:
         ss.f_estimators = int(campaign.model_options['n_estimators'])
@@ -249,46 +253,78 @@ def load_day0(name, data):
         ss.day0_error = 'Could not read "{}": {}'.format(name, error)
         return
     ss.day0 = {'name': name, 'frame': frame, 'raw': raw}
-    details = day0.detail_columns(frame, ss.f_target)
-    results = [c for c in numeric if c not in details] or numeric
-    ss.f_day0_target = ss.f_target if ss.f_target in results else results[-1]
-    ss.f_day0_sd, ss.f_day0_n = day0.detail_columns(frame, ss.f_day0_target)
+    sd, replicates = day0.detail_columns(frame)
+    wanted = [m for m in measured_names(ss.f_target) if m in numeric]
+    results = [c for c in numeric if c not in (sd, replicates) and not any(day0.sd_column(frame, m, False) == c
+                                                                           for m in numeric if m != c)]
+    ss.f_day0_measures = wanted or [(results or numeric)[-1]]
+    ss.f_day0_n = replicates
+    for m in ss.f_day0_measures:
+        ss[sd_key(m)] = day0.sd_column(frame, m, len(ss.f_day0_measures) == 1)
     if rows_are_blank():
         rows_from_day0()
 
 
+def measured_names(text):
+    """The measured values typed into one box, separated by commas."""
+    return [name for name in (' '.join(part.split()) for part in str(text or '').split(',')) if name]
+
+
+def sd_key(measurement):
+    """The form key of the day 0 column with a measured value's standard deviation."""
+    return 'f_day0_sd::{}'.format(measurement)
+
+
+def day0_measurements():
+    """The day 0 columns chosen as measured values (those in the table)."""
+    ss = st.session_state
+    if ss.day0 is None:
+        return []
+    columns = list(ss.day0['frame'].columns)
+    return [c for c in ss.get('f_day0_measures') or [] if c in columns]
+
+
 def day0_detail_options():
-    """The choices for the day 0 standard deviation and number of replicates: none or a numeric
-    column other than the measured value. A choice that is no longer offered becomes none."""
+    """The choices for the day 0 standard deviations and number of replicates: none or a numeric
+    column that is not a measured value. A choice that is no longer offered becomes none."""
     ss = st.session_state
     frame = ss.day0['frame']
-    options = [None] + [c for c in day0.numeric_columns(frame) if c != ss.get('f_day0_target')]
-    for key in ('f_day0_sd', 'f_day0_n'):
+    measures = day0_measurements()
+    options = [None] + [c for c in day0.numeric_columns(frame) if c not in measures]
+    for m in measures:                              # a measured value just chosen: its column found by name
+        if sd_key(m) not in ss:
+            ss[sd_key(m)] = day0.sd_column(frame, m, len(measures) == 1)
+    for key in ['f_day0_n'] + [sd_key(m) for m in measures]:
         if ss.get(key) not in options:
             ss[key] = None
     return options
 
 
 def day0_details():
-    """``(sd, replicates)``: the day 0 columns chosen for the standard deviation and the number of
-    replicates (None for none, or without day 0 data)."""
+    """``({measured value: its standard deviation column or None}, number of replicates column or
+    None)`` chosen for the day 0 data (empty without day 0 data)."""
     ss = st.session_state
     if ss.day0 is None:
-        return None, None
-    columns, target = set(ss.day0['frame'].columns), ss.get('f_day0_target')
-    return tuple(ss.get(key) if ss.get(key) in columns and ss.get(key) != target else None
-                 for key in ('f_day0_sd', 'f_day0_n'))
+        return {}, None
+    measures = day0_measurements()
+    columns = set(ss.day0['frame'].columns) - set(measures)
+
+    def chosen(key):
+        return ss.get(key) if ss.get(key) in columns else None
+
+    return {m: chosen(sd_key(m)) for m in measures}, chosen('f_day0_n')
 
 
 def rows_from_day0():
-    """Replace the variable rows by a first guess from the day 0 columns (without the measured value
-    and the columns chosen for its standard deviation and number of replicates)."""
+    """Replace the variable rows by a first guess from the day 0 columns (without the measured
+    values and the columns chosen for their standard deviations and number of replicates)."""
     ss = st.session_state
     raw, frame = ss.day0['raw'], ss.day0['frame']
     names = list(frame.columns)
-    target = raw.columns[names.index(ss.f_day0_target)]
-    ignore = [raw.columns[names.index(c)] for c in day0_details() if c is not None]
-    variables, skipped = day0.infer_variables(raw, target, ignore=ignore)
+    sds, replicates = day0_details()
+    ignore = [raw.columns[names.index(c)] for c in day0_measurements() + list(sds.values()) + [replicates]
+              if c is not None]
+    variables, skipped = day0.infer_variables(raw, None, ignore=ignore)
     set_rows(variables)
     ss.day0['skipped'] = skipped
 

@@ -152,20 +152,47 @@ def _example(variable, k):
 
 
 def template(variables=(), target='Result'):
-    """A CSV showing what day 0 data looks like: a header and three example rows. The first
-    two are a replicate pair (the same recipe measured twice, a row each); the third is the
-    mean of three replicates, with their standard deviation and number in the last two
-    columns, which stay empty in the rows of single measurements. With no variables defined
-    yet, two made-up ones show the layout."""
+    """A CSV showing what day 0 data looks like: a header and example rows. ``target``: the
+    measured value, or a list of them. Two rows are a replicate pair (the same recipe measured
+    twice, a row each) and one is the mean of three replicates, with their standard deviation
+    and number in the last columns, which stay empty in the rows of single measurements. With
+    a paired variable, the first recipe is shown with each of its categories. With no
+    variables defined yet, two made-up ones show the layout."""
     variables = list(variables) or [Continuous('Mg-glutamate', 0, 10, unit='mM'),
                                     Categorical('Promoter', ['T7', 'T3'])]
+    measurements = [target or 'Result'] if isinstance(target, str) or target is None else list(target)
+    paired = next((v for v in variables if getattr(v, 'paired', False)), None)
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator='\n')
-    writer.writerow([v.label for v in variables] + [target or 'Result', col.SD, col.N])
-    for k, result, sd, n in ((0, 1.0, '', ''), (0, 1.1, '', ''), (1, 2.0, 0.15, 3)):
-        writer.writerow(['{:g}'.format(x) if not isinstance(x, str) else x
-                         for x in (_example(v, k) for v in variables)] + [result, sd, n])
+    writer.writerow([v.label for v in variables] + col.result_columns(measurements))
+    if paired is None:
+        examples = [(0, None, 1.0, '', ''), (0, None, 1.1, '', ''), (1, None, 2.0, 0.15, 3)]
+    else:
+        examples = [(0, c, 1.0 + 0.5 * i, '', '') for i, c in enumerate(paired.categories)]
+        examples += [(0, paired.categories[0], 1.1, '', ''), (1, paired.categories[0], 2.0, 0.15, 3)]
+    for k, category, result, sd, n in examples:
+        recipe = [category if v is paired else _example(v, k) for v in variables]
+        results = [x for j in range(len(measurements)) for x in (result + j, sd)] + [n]
+        writer.writerow(['{:g}'.format(x) if not isinstance(x, str) else x for x in recipe] + results)
     return buffer.getvalue()
+
+
+def sd_column(frame, measurement, alone=True):
+    """The column that looks like the standard deviation of ``measurement``: called "<name> SD"
+    or "SD <name>" (also std, stdev, standard deviation, ...), or, when it is the only measured
+    value (``alone``), just "SD" or "Standard deviation". Its numbers must be 0 or more. None if
+    there is none."""
+    name = _words(measurement)
+    for column in frame.columns:
+        if column == measurement:
+            continue
+        words = _words(column)
+        if not any(words in (name + ' ' + sd, sd + ' ' + name) or (alone and words == sd) for sd in SD_NAMES):
+            continue
+        numbers = _column_numbers(frame[column])
+        if numbers and min(numbers) >= 0:
+            return column
+    return None
 
 
 # --------------------------------------------------------------------------- the part not pipetted

@@ -114,6 +114,13 @@ class TabPFNSurrogate(Surrogate):
         prediction, quantiles = self._predict(X, quantiles=[tail, 1.0 - tail])
         return prediction, quantiles[0], quantiles[1]
 
+    def predict_distribution(self, X, probabilities):
+        """The quantiles of TabPFN's own predictive distribution (not a normal approximation),
+        from the same model call as the mean and std."""
+        prediction, quantiles = self._predict(X, quantiles=[float(p) for p in probabilities])
+        values = np.column_stack(quantiles) if len(prediction) else np.empty((0, len(probabilities)))
+        return prediction, values
+
     def _predict(self, X, quantiles=None):
         X = as_2d_float(X)
         means, stds, parts = [], [], []

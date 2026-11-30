@@ -76,7 +76,7 @@ def test_day0_rows_can_be_means_with_their_standard_deviation():
     assert data[col.ID].tolist() == [1, 1, 1, 2, 3, 4] and data[col.N].fillna(1).tolist() == [1, 1, 1, 3, 1, 2]
     assert data[col.SD].iloc[[3, 5]].tolist() == [0.2, 0.1] and data[col.SD].iloc[[0, 4]].isna().all()
     samples = campaign.samples()
-    assert samples[col.N].tolist() == [3, 3, 1, 2] and campaign.measurements == 9 and len(campaign.measured) == 6
+    assert samples[col.N].tolist() == [3, 3, 1, 2] and campaign.n_measured == 9 and len(campaign.measured) == 6
     assert samples['sfGFP'].tolist() == pytest.approx([31 / 30, 2.0, 2.5, 3.0])
     assert samples[col.SD].iloc[0] == pytest.approx(np.std([1.0, 1.2, 0.9], ddof=1))
     assert samples[col.SD].iloc[[1, 3]].tolist() == pytest.approx([0.2, 0.1]) and np.isnan(samples[col.SD].iloc[2])
@@ -100,13 +100,13 @@ def test_a_mean_counts_as_its_replicates():
     other.add_data(summary)                                            # the standard column names need no naming
     columns = ['sfGFP', col.SD, col.N]
     pd.testing.assert_frame_equal(one.samples()[columns], other.samples()[columns])
-    assert one.measurements == other.measurements == 4 and len(other.data) == 2
+    assert one.n_measured == other.n_measured == 4 and len(other.data) == 2
     a, b = one.fit(), other.fit()
     assert np.array_equal(a.X, b.X) and a.y[:3].mean() == pytest.approx(b.y[:3].mean())
     assert a.y[:3].std(ddof=1) == pytest.approx(b.y[:3].std(ddof=1))
     plain = Campaign(design(), target='sfGFP', model=FAST)
     plain.add_data(summary, sd=None, replicates=None)                  # columns not used: two single values
-    assert plain.measurements == 2 and plain.data[col.N].isna().all()
+    assert plain.n_measured == 2 and plain.data[col.N].isna().all()
 
 
 @pytest.mark.parametrize('change, message', [
@@ -126,8 +126,8 @@ def test_bad_standard_deviations_and_replicate_numbers(change, message):
 
 def test_the_columns_for_the_standard_deviation_and_the_replicates():
     for options, message in [({'sd': 'missing'}, 'no "missing" column for the standard deviation'),
-                             ({'sd': 'sfGFP'}, 'holds the measured value'), ({'replicates': 'Mg'}, '"Mg" is a variable'),
-                             ({'sd': 'SD', 'replicates': 'SD'}, 'two different columns')]:
+                             ({'sd': 'sfGFP'}, 'holds a measured value'), ({'replicates': 'Mg'}, '"Mg" is a variable'),
+                             ({'sd': 'SD', 'replicates': 'SD'}, 'need columns of their own')]:
         with pytest.raises(CampaignError, match=message):
             Campaign(design(), target='sfGFP', model=FAST).add_data(summary_table(), **options)
     zero = summary_table().assign(SD=[0, None, None, 0.2, None, 0.1])  # an SD of 0 needs no replicate number
@@ -161,7 +161,7 @@ def test_a_sample_can_be_entered_as_one_mean_in_the_workbook():
     loaded = Campaign.from_workbook(_edit(data, fill))
     assert len(loaded.data) == 12 + 3 + 1 + 1                           # the empty rows of samples 6 and 7 are gone
     samples = loaded.samples().set_index(col.ID)
-    assert samples.loc[[5, 6, 7], col.N].tolist() == [3, 3, 2] and loaded.measurements == 12 + 8
+    assert samples.loc[[5, 6, 7], col.N].tolist() == [3, 3, 2] and loaded.n_measured == 12 + 8
     assert samples.loc[[6, 7], col.SD].tolist() == pytest.approx([0.1, 0.05])
     assert samples.loc[5, col.SD] == pytest.approx(np.std([1.0, 1.1, 1.3], ddof=1))
     assert loaded.data.loc[loaded.data[col.ID] == 7, col.REPLICATE].tolist() == [2]
@@ -185,7 +185,7 @@ def test_day0_templates_and_the_columns_found_by_name():
     template = day0.read_table(day0.template(design(), 'sfGFP').encode('utf-8-sig'), 'template.csv')
     assert list(template.columns)[-3:] == ['sfGFP', col.SD, col.N] and template[col.N].tolist()[2] == 3
     campaign = Campaign(design(), target='sfGFP', model=FAST)
-    assert campaign.add_data(template) == 3 and campaign.measurements == 5
+    assert campaign.add_data(template) == 3 and campaign.n_measured == 5
     frame = pd.DataFrame({'SDS (mM)': [1, 2], 'Replicate': [1, 2], 'n': [3, 3], 'sfGFP': [1.0, 2.0],
                           'Std. Dev. (a.u.)': [0.1, 0.2], 'Number of replicates': [3, 3]})
     assert day0.detail_columns(frame, 'sfGFP') == ('Std. Dev. (a.u.)', 'Number of replicates')
@@ -242,7 +242,7 @@ def test_a_round_reports_its_progress_and_stays_the_same():
     done = [d for d, _ in reports]
     assert done == sorted(done) and done[0] == 0.0 and done[-1] == pytest.approx(1.0)
     texts = ' | '.join(text for _, text in reports)
-    for expected in ('Fitting Fast test model to 14 measurements', 'Scoring 400 candidate recipes',
+    for expected in ('Fitting Fast test model to 14 samples', 'Scoring 400 candidate recipes',
                      'Fantasy batch' + DOT + 'recipe 2 of 5', 'Fantasy batch' + DOT + 'recipe 5 of 5',
                      'Predicting the 5 chosen recipes', 'Hill-climbing from the 5 best candidates' + DOT +
                      'move 1 of at most 4, 5 of 5 climbs still improving',

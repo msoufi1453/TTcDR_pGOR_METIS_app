@@ -17,6 +17,18 @@ N = 'Number of replicates'          # how many measurements a row's result is th
 RESULT_DETAILS = (SD, N)            # after the result column
 
 
+def sd(measurement, measurements):
+    """The standard deviation column of a measurement: "Standard deviation" when the campaign
+    measures one value, "<measurement> SD" when it measures several."""
+    return SD if len(measurements) == 1 else '{} SD'.format(measurement)
+
+
+def result_columns(measurements):
+    """The columns a sample's results take: each measurement and its standard deviation, then the
+    number of replicates the row stands for (shared by the measurements of a row)."""
+    return [name for m in measurements for name in (m, sd(m, measurements))] + [N]
+
+
 def predicted(target):
     """Header of the prediction column, e.g. "Predicted Yield"."""
     return 'Predicted {}'.format(target)

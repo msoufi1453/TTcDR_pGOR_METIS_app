@@ -40,9 +40,32 @@ class BaggedRidge(Surrogate):
         return {'name': self.name, 'members': self.members}
 
 
+class PairwiseRidge(BaggedRidge):
+    """``BaggedRidge`` with the products of every two features too, so it can learn that one
+    variable (a paired plasmid, say) changes the effect of another, as TabPFN can."""
+
+    name = 'pairwise_ridge'
+
+    def _design(self, X):
+        Z = (np.asarray(X, dtype=float) - self.mean_) / self.scale_
+        i, j = np.triu_indices(Z.shape[1], k=1)
+        return np.hstack([np.ones((len(Z), 1)), Z, Z ** 2, Z[:, i] * Z[:, j]])
+
+
+PAIRWISE = 'pairwise-test-model'
+
+
 def register_fast_model():
     """Register the stand-in under ``FAST`` (idempotent) and return its key."""
     if FAST not in MODELS:
         register_model(FAST, 'Fast test model', lambda seed=0, **options: BaggedRidge(seed=seed, **options),
                        max_variables=6000, pool_size=(400, 400))
     return FAST
+
+
+def register_pairwise_model():
+    """Register ``PairwiseRidge`` under ``PAIRWISE`` (idempotent) and return its key."""
+    if PAIRWISE not in MODELS:
+        register_model(PAIRWISE, 'Pairwise test model', lambda seed=0, **options: PairwiseRidge(seed=seed, **options),
+                       max_variables=6000, pool_size=(400, 400))
+    return PAIRWISE

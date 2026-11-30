@@ -61,8 +61,8 @@ def write(table, headers, fill_column, state, instructions, metadata):
     """Workbook bytes.
 
     ``table``: the data, one row per measurement. ``headers``: the header for each of its
-    columns. ``fill_column``: the column whose empty cells the user fills in.
-    ``metadata``: ``[(key, value)]``; a row whose value is None is a section title.
+    columns. ``fill_column``: the column (or a list of columns) whose empty cells the user
+    fills in. ``metadata``: ``[(key, value)]``; a row whose value is None is a section title.
     """
     book = Workbook()
     sheet = book.active
@@ -71,11 +71,12 @@ def write(table, headers, fill_column, state, instructions, metadata):
         cell = _put(sheet, 1, c, headers[name])
         cell.font, cell.fill = BOLD, HEADER
         cell.alignment = Alignment(wrap_text=True, vertical='top')
-    fill_at = list(table.columns).index(fill_column) + 1
+    fill = [fill_column] if isinstance(fill_column, str) else list(fill_column)
+    fill_at = {list(table.columns).index(name) + 1 for name in fill}
     for r, row in enumerate(table.itertuples(index=False), start=2):
         for c, value in enumerate(row, start=1):
             cell = _put(sheet, r, c, value)
-            if c == fill_at and cell.value is None:
+            if c in fill_at and cell.value is None:
                 cell.fill = TO_FILL
     sheet.freeze_panes = 'A2'
     _widths(sheet, [max(10, min(28, len(str(headers[name])) + 2)) for name in table.columns])

@@ -56,6 +56,17 @@ class Surrogate:
         mean = np.asarray(prediction.mean, dtype=float)
         return prediction, mean - half, mean + half
 
+    def predict_distribution(self, X, probabilities):
+        """``(prediction, values)``: the prediction and, per row of ``X``, the quantiles of the
+        predictive distribution at ``probabilities`` (an ``(n, len(probabilities))`` array). The
+        default treats the prediction as normal; models with a full distribution override it."""
+        from scipy.stats import norm
+        prediction = self.predict(X)
+        z = norm.ppf(np.asarray(probabilities, dtype=float))
+        mean, std = np.asarray(prediction.mean, dtype=float), np.asarray(prediction.std, dtype=float)
+        values = mean[:, None] + std[:, None] * z
+        return prediction, values
+
     def refit(self, X, y, noise_var=None):
         """Refit on new data keeping hyperparameters fixed. Defaults to ``fit``."""
         return self.fit(X, y, noise_var=noise_var)

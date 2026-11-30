@@ -69,6 +69,9 @@ def apply_edit(rnd, variant, proposal, edited):
             prediction = proposal.predict(snapped.loc[kept])
             for column, key in zip(col.prediction_columns(campaign.target), ('mean', 'low', 'high')):
                 table.loc[kept, column] = prediction[key].to_numpy()
+            for name in campaign.inputs if not campaign.simple else []:
+                if name in prediction.columns and col.predicted(name) in table.columns:
+                    table.loc[kept, col.predicted(name)] = prediction[name].to_numpy()
         _keep(rnd, variant, table, len(kept), notes)        # inside: a click meanwhile does not lose the edit
     return True
 
@@ -109,10 +112,10 @@ def simulate_lab(variant):
     if staged.get('campaign') is None:
         return
     campaign = staged['campaign'].copy()
-    pending = campaign.data[campaign.target].isna()
+    pending = campaign.data[campaign.measurements].isna().all(axis=1)
     rows = campaign.data.loc[pending]
     try:
-        campaign.data.loc[pending, campaign.target] = tutorial.simulate(
+        campaign.data.loc[pending, campaign.measurements[0]] = tutorial.simulate(
             rows, rows[col.REPLICATE].to_numpy(), seed=int(rows[col.ROUND].max()))
     except (KeyError, VariableError, ValueError):
         ss.notice = ('The simulated lab only knows the tutorial\'s 11 components and their four steps. Go back, '
@@ -186,14 +189,25 @@ def _editor(rnd, variant):
             config[v.name] = st.column_config.NumberColumn(v.label, min_value=v.low, max_value=v.high,
                                                            required=True, format='%.6g')
     predictions = [c for c in col.prediction_columns(campaign.target) if c in table.columns]
+    predictions += [col.predicted(name) for name in (campaign.inputs if not campaign.simple else [])
+                    if col.predicted(name) in table.columns]
+    paired = campaign.paired
+    shown_names = [n for n in campaign.names if paired is None or n != paired.name]     # made with every category
     for column in predictions:
         config[column] = st.column_config.NumberColumn(column, format='%.4g')
     shown = table.copy()
-    shown.insert(0, col.ID, campaign.next_sample_id + shown[col.POINT] - 1)          # as the workbook will number them
-    config[col.ID] = st.column_config.NumberColumn(col.ID, format='%d')
+    if paired is None:                                  # as the workbook will number them
+        shown.insert(0, col.ID, campaign.next_sample_id + shown[col.POINT] - 1)
+        config[col.ID] = st.column_config.NumberColumn(col.ID, format='%d')
+    else:                                               # one Sample ID per category of the paired variable
+        k = len(paired.categories)
+        shown.insert(0, col.ID, [', '.join(str(campaign.next_sample_id + (p - 1) * k + j) for j in range(k))
+                                 for p in shown[col.POINT]])
+        config[col.ID] = st.column_config.TextColumn('Sample IDs', help='One per {}: {}.'.format(
+            paired.name, ', '.join(paired.categories)))
     return st.data_editor(shown, column_config=config, disabled=[col.ID, col.POINT] + predictions + held,
                           hide_index=True,
-                          column_order=[col.ID, col.POINT] + predictions + campaign.names,    # predictions in view
+                          column_order=[col.ID, col.POINT] + predictions + shown_names,       # predictions in view
                           use_container_width=True, num_rows='fixed', height=insight.table_height(len(table)),
                           key='e_recipes_{}_{}'.format(variant, rnd['version']))
 
@@ -207,7 +221,12 @@ def _recipes_tab(rnd, variant, proposal, staged):
     notes = ['Change any cell to adjust a recipe: steps and categories from a list, continuous values by typing.']
     if proposal.guided:
         notes.append('"{}" is the model\'s prediction and the two interval columns the range it expects 80% of '
-                     'measurements to fall in; they update when you change a recipe.'.format(col.predicted(target)))
+                     'values to fall in{}; they update when you change a recipe.'.format(
+                         col.predicted(target), '' if campaign.simple else
+                         '; "Predicted <input>" is its prediction of each input'))
+    if campaign.paired is not None:
+        notes.append('Every recipe is made with each {} ({}).'.format(campaign.paired.name,
+                                                                      ', '.join(campaign.paired.categories)))
     if campaign.liquid is not None:
         notes.append(texts.ROUNDING)
     st.caption(' '.join(notes))
@@ -216,10 +235,13 @@ def _recipes_tab(rnd, variant, proposal, staged):
         return
     st.subheader('Download the round')
     recipes, replicates = len(rnd['tables'][variant]), rnd['replicates']
-    st.markdown('The workbook lists {} recipe{} x {} replicate{} = **{} rows to fill in**{}.'.format(
-        recipes, 's' if recipes != 1 else '', replicates, 's' if replicates != 1 else '', recipes * replicates,
+    paired = campaign.paired
+    each = ' x {} {}'.format(len(paired.categories), paired.name) if paired is not None else ''
+    st.markdown('The workbook lists {} recipe{}{} x {} replicate{} = **{} rows to fill in**{}.'.format(
+        recipes, 's' if recipes != 1 else '', each, replicates, 's' if replicates != 1 else '',
+        recipes * replicates * (len(paired.categories) if paired is not None else 1),
         ', after the results of the earlier rounds' if len(campaign.data) else ''))
-    st.markdown(texts.DOWNLOAD_STEPS.format(target=target, next=proposal.round + 1))
+    st.markdown(texts.DOWNLOAD_STEPS.format(target=' and '.join(campaign.measurements), next=proposal.round + 1))
     st.download_button('Download the round {} workbook (.xlsx)'.format(proposal.round), staged['workbook'],
                        file_name='METIS_{}_round{}.xlsx'.format(safe_filename(campaign.name), proposal.round),
                        mime=XLSX, type='primary', key='d_workbook')
