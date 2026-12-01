@@ -6,6 +6,8 @@ column 1, row A), then one row per liquid with the volume for each well in µL. 
 column by column (1A, 1B, ... 1H, 2A, ...), 96 per plate, one well per measurement, in
 the order of the Experiments sheet. The diluent tops every well up to the pipettable
 volume: the whole sample, unless part of it is taken by liquids the dispenser does not add.
+A TTcDR campaign gets the lab's plate instead (``ttcdr_plan``): one well per sample down columns
+1, 4, 7 and 10, the positive control in 1A and 1B, and the plasmid DNA from two tubes.
 
 The protocol file is built by that repository's ``idot_builder`` (copied to
 ``metis.idot``), which re-reads and verifies the file before handing it over.
@@ -17,6 +19,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from ..idot import idot_builder
@@ -88,11 +91,19 @@ class PipettingPlan:
 
 def pipetting_plan(rows, variables, liquid):
     """The plan for ``rows``: one row per measurement, with ``Plate`` and ``Well`` assigned
-    and a column per variable."""
+    and a column per variable. A TTcDR campaign (a paired variable and "plasmid DNA") gets the
+    lab's plate layout instead (``ttcdr_plan``)."""
     if liquid is None:
         raise VariableError('Pipetting needs liquid handling to be switched on.')
     if not len(rows):
         raise VariableError('There are no recipes to pipette.')
+    if is_ttcdr(variables):
+        return ttcdr_plan(rows, variables, liquid)
+    return _plan(rows, variables, liquid)
+
+
+def _plan(rows, variables, liquid):
+    """The standard plan: one well per row of ``rows``, as its ``Plate`` and ``Well`` say."""
     droplet = Decimal(repr(float(liquid.droplet_nl))) / 1000            # µL per droplet, exact
     volumes, notes, used = {}, [], pd.Series(0, index=rows.index, dtype='int64')
 
@@ -152,6 +163,119 @@ def pipetting_plan(rows, variables, liquid):
                               if name not in empty}, index=wells, dtype=object).T
         plates.append(sheet)
     layout = rows[[columns.PLATE, columns.WELL, columns.ID, columns.POINT, columns.REPLICATE]].reset_index(drop=True)
+    return PipettingPlan(plates, layout, notes)
+
+
+# --------------------------------------------------------------------------- the TTcDR / pGOR plate
+# The lab's layout, as in the final pipetting sheets of rounds 1 and 2: the iDOT fills one well per sample
+# down columns 1, 4, 7 and 10 (32 a plate) and each well is split by hand into the two wells to its right.
+# 1A and 1B hold the positive control (active, inactive); then every recipe, active then inactive. The
+# plasmid DNA comes from two tubes, named as in those sheets.
+TTCDR_COLUMNS = (1, 4, 7, 10)
+TTCDR_PLASMID = 'plasmid DNA'
+TTCDR_ACTIVE = 'plasmid DNA ({} nM stock)'          # the liquid of the active samples ({}: the stock)
+TTCDR_INACTIVE = 'inactive plasmid ({} nM)'         # and of the inactive ones
+#: The positive control, µL per variable (and the stock its volume was made for), exactly as in those sheets.
+TTCDR_CONTROL = {
+    'HEPES buffer, pH 8.0': ('2.0', 1750), 'Potassium glutamate': ('0.942307692', 2600),
+    'Hemi-magnesium glutamate': ('1.25125', 400), 'Spermidine': ('0.13125', 100), 'DTT': ('0.21', 1000),
+    '20 amino acid stocks': ('4.2', 3), 'tRNAs': ('1.213333333', 15), 'ATP': ('0.39375', 100),
+    'GTP': ('0.2625', 100), 'CTP': ('0.13125', 100), 'UTP': ('0.13125', 100), 'Creatine phosphate': ('0.875', 1000),
+    'dNTPs': ('0.84', 100), 'NADPH': ('0.175', 100), 'Glyoxylate': ('0.175', 1000),
+    'linear DNA': ('1.052631579', 133), 'plasmid DNA': ('0.257352941', 34)}
+TTCDR_CONTROL_WATER = '11.91812445'                 # tops the control up to the 26.16 µL pipetted per well
+
+
+def is_ttcdr(variables):
+    """True for a TTcDR campaign: a paired variable (the plasmid) and the numeric variable "plasmid DNA"."""
+    return (any(getattr(v, 'paired', False) for v in variables)
+            and any(v.numeric and v.name == TTCDR_PLASMID for v in variables))
+
+
+def ttcdr_wells(n):
+    """``[(plate, well)]`` for ``n`` iDOT wells: down columns 1, 4, 7 and 10 (rows A to H), 32 to a plate."""
+    per = len(ROWS) * len(TTCDR_COLUMNS)
+    return [(i // per + 1, '{}{}'.format(TTCDR_COLUMNS[i % per // len(ROWS)], ROWS[i % len(ROWS)])) for i in range(n)]
+
+
+def _ttcdr_control(variables, liquid):
+    """The control's volume in each liquid (the plasmid DNA under its own variable's liquid name)."""
+    pipetted = [v for v in variables if v.numeric and is_pipetted(v)]
+    names = {v.name for v in pipetted}
+    problems = ['{} has no control volume'.format(v.name) for v in pipetted if v.name not in TTCDR_CONTROL]
+    problems += ['{} is in the control but not a pipetted variable'.format(n) for n in TTCDR_CONTROL if n not in names]
+    problems += ['the control volume of {} was made for a {} stock, not {}'.format(v.name, _number(
+        TTCDR_CONTROL[v.name][1]), _number(v.stock)) for v in pipetted
+        if v.name in TTCDR_CONTROL and float(TTCDR_CONTROL[v.name][1]) != float(v.stock)]
+    control = {liquid_name(v): Decimal(TTCDR_CONTROL[v.name][0]) for v in pipetted if v.name in TTCDR_CONTROL}
+    control[liquid.diluent] = Decimal(TTCDR_CONTROL_WATER)
+    total = sum(control.values())
+    if abs(float(total) - liquid.pipettable_ul) > 1e-6:
+        problems.append('the control adds up to {} µL, not the {} µL pipetted per well'.format(
+            _text(total), _number(liquid.pipettable_ul)))
+    if problems:
+        raise VariableError('The positive control of the TTcDR plate does not fit this campaign: {}. Update '
+                            'TTCDR_CONTROL in metis/campaign/pipetting.py.'.format('; '.join(problems)))
+    return control
+
+
+def ttcdr_plan(rows, variables, liquid):
+    """The TTcDR plan for a round's ``rows``: one iDOT well per sample (its replicates are split by
+    hand), the positive control in 1A and 1B, then each recipe with the active plasmid and then the
+    inactive one, down columns 1, 4, 7 and 10. A recipe's volumes are those of the standard sheet."""
+    paired = next(v for v in variables if getattr(v, 'paired', False))
+    plasmid = next(v for v in variables if v.numeric and v.name == TTCDR_PLASMID)
+    names = {c.lower(): c for c in paired.categories}
+    if set(names) != {'active', 'inactive'}:
+        raise VariableError('The TTcDR plate needs the categories of {} to be "active" and "inactive".'.format(
+            paired.name))
+    if paired.volume_ul > 0:
+        raise VariableError('In the TTcDR plate {} is pipetted from an active and an inactive tube: set the volume '
+                            'of {} to 0.'.format(plasmid.name, paired.name))
+    active, inactive = names['active'], names['inactive']
+    control = _ttcdr_control(variables, liquid)       # liquid name -> µL, the diluent last
+    samples = rows.drop_duplicates(columns.ID)        # one well per sample: its replicates are split off by hand
+    samples = samples.iloc[np.lexsort((samples[paired.name].ne(active).to_numpy(), samples[columns.POINT].to_numpy(),
+                                       samples[columns.ROUND].to_numpy()))].reset_index(drop=True)
+    places = ttcdr_wells(len(samples) + 2)            # the first two for the control
+    samples[columns.PLATE] = [plate for plate, _ in places[2:]]
+    samples[columns.WELL] = [well for _, well in places[2:]]
+    base = _plan(samples, [v for v in variables if v is not paired], liquid)     # the standard volumes
+    source = liquid_name(plasmid)
+    inactive_row, active_row = (TTCDR_INACTIVE.format(_number(plasmid.stock)),
+                                TTCDR_ACTIVE.format(_number(plasmid.stock)))
+    order = []                                        # the standard rows, the plasmid DNA as two rows
+    for name in list(control)[:-1] + [n for p in base.plates for n in p.index if n not in control]:
+        order += [inactive_row, active_row] if name == source else [name]
+    order = [n for n in dict.fromkeys(order) if n != liquid.diluent] + [liquid.diluent]
+    category = dict(zip(zip(samples[columns.PLATE], samples[columns.WELL]), samples[paired.name]))
+    plates = []
+    for number, standard in enumerate(base.plates, start=1):
+        sheet = pd.DataFrame({well: [standard.loc[n, well] if n in standard.index else Decimal(0) for n in order]
+                              for well in standard.columns}, index=order, dtype=object)
+        for well in standard.columns:                 # the plasmid DNA from the tube of the sample's own plasmid
+            own = active_row if category[(number, well)] == active else inactive_row
+            sheet.loc[own, well] = standard.loc[source, well] if source in standard.index else Decimal(0)
+        if number == 1:
+            wells = {'1A': active_row, '1B': inactive_row}
+            head = pd.DataFrame({well: [control[source] if n == own else Decimal(0) if n in wells.values()
+                                        else control.get(n, Decimal(0)) for n in order]
+                                 for well, own in wells.items()}, index=order, dtype=object)
+            sheet = pd.concat([head, sheet], axis=1)
+        plates.append(sheet)
+    notes = [n for n in base.notes if not any(n.startswith(name + ' is never dispensed') for name in order)]
+    notes[:0] = ['The iDOT fills columns 1, 4, 7 and 10 (rows A to H), one well per sample: split each well by hand '
+                 'into the two wells to its right. 1A and 1B are the positive control (active, inactive) at the '
+                 'volumes of the earlier rounds; then every recipe with the active plasmid and then the inactive one.',
+                 '{} comes from two tubes: "{}" for the active samples and "{}" for the inactive ones.'.format(
+                     plasmid.name, active_row, inactive_row)]
+    layout = pd.DataFrame({columns.PLATE: [p for p, _ in places], columns.WELL: [w for _, w in places],
+                           columns.ID: pd.array([None, None] + list(samples[columns.ID]), dtype='Int64'),
+                           columns.POINT: pd.array([None, None] + list(samples[columns.POINT]), dtype='Int64'),
+                           paired.name: [active, inactive] + list(samples[paired.name]),
+                           'Sample': ['positive control'] * 2 + ['recipe'] * len(samples),
+                           'Split by hand into': ['{}{}, {}{}'.format(int(w[:-1]) + 1, w[-1], int(w[:-1]) + 2, w[-1])
+                                                  for _, w in places]})
     return PipettingPlan(plates, layout, notes)
 
 
